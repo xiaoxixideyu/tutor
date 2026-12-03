@@ -16,7 +16,7 @@ import {
 } from './fixtures/tutor.ts'
 import { browser, hasChrome } from './fixtures/browser.ts'
 import { judgmentFetch, noulReply } from './fixtures/judgment.ts'
-import { ESCAPED_LESSON } from './fixtures/markdown.ts'
+import { ESCAPED_LESSON, LEGACY_FEEDBACK, STRUCTURED_FEEDBACK } from './fixtures/markdown.ts'
 
 function longHistory(system: ReturnType<typeof systemFixture>['system']) {
   for (let index = 0; index < 18; index++)
@@ -412,6 +412,99 @@ it('网页能创建目标、接受 agent 活动、选择答案并显示真实反
   await page.wait('!!document.querySelector(".message.grade")')
   assert.match(await page.evaluate<string>('document.body.innerText'), /100%/)
   assert.equal(app.system.service.view(courseId).supported, 0)
+})
+
+it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触发模型', { skip: !hasChrome }, async (t) => {
+  const fixture = systemFixture(t, scriptedTransport([]))
+  const app = createTutorServer(fixture.options)
+  const skill = {
+    ...SKILL,
+    id: 'redis-leaderboard',
+    title: '设计 Redis 排行榜',
+    description: '正确选择数据结构并保证积分更新的一致性',
+    unit: 'Redis 应用',
+    criteria: [
+      { id: 'structure', description: '选择适合排序的数据结构', critical: true },
+      { id: 'commands', description: '准确使用增分与取榜命令', critical: true },
+      { id: 'atomicity', description: '保证增分与过期设置的原子性', critical: true },
+      { id: 'tradeoffs', description: '说明结构成本与 TTL 设计', critical: false },
+    ],
+  }
+  app.system.service.create({ id: 'alpha', goal: '掌握 Redis 排行榜的命令、原子性与过期策略' })
+  app.system.service.updateCurriculum('alpha', { skills: [skill], reason: '显示验证' }, 'seed', 0)
+  app.system.service.presentActivity('alpha', activity('', '', {
+    kind: 'practice',
+    title: '排行榜：积分更新与一致性',
+    body: '分析排行榜方案，说明数据结构、增分与取榜命令，以及过期设置的原子性。',
+    skillIds: [skill.id],
+    questions: [LEGACY_FEEDBACK, STRUCTURED_FEEDBACK].map((_, index) => ({
+      id: 'q' + index,
+      type: 'open',
+      prompt: '请解释排行榜的实现与关键取舍。',
+      answer: '使用 ZSET 与 ZINCRBY，通过事务保证增分与设置过期时间的原子性。',
+      criterionIds: skill.criteria.map((item) => item.id),
+      dimension: 'application',
+      difficulty: 2,
+    })),
+  }), 'present', 1, 'display-test')
+  for (const [index, feedback] of [LEGACY_FEEDBACK, STRUCTURED_FEEDBACK].entries()) {
+    const view = app.system.service.view('alpha')
+    app.system.service.beginAnswer('alpha', {
+      requestId: 'answer-' + index,
+      activityId: view.active!.id,
+      questionId: 'q' + index,
+      contentHash: view.active!.contentHash,
+      answer: '使用 ZSET；以用户 ID 作为 member、积分作为 score，再通过 Pipeline 设置过期。',
+      expectedRevision: view.revision,
+    })
+    app.system.service.commitAnswer('alpha', 'answer-' + index, {
+      score: 0.35,
+      correct: false,
+      feedback,
+      criteria: skill.criteria.map((item, criterionIndex) => ({
+        id: item.id,
+        met: criterionIndex === 0,
+        note: criterionIndex === 0 ? '数据结构选择合理。' : '需要补充具体命令、保证原子性并说明设计取舍。',
+      })),
+    })
+  }
+  const before = app.system.repository.read('alpha')
+  app.server.listen(0, '127.0.0.1')
+  await once(app.server, 'listening')
+  t.after(async () => {
+    app.server.closeAllConnections()
+    await app.close()
+  })
+  const page = await browser(t, 'http://127.0.0.1:' + (app.server.address() as { port: number }).port + '/app.html#/course/alpha')
+  await page.command('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await page.wait('document.querySelectorAll(".message.grade").length === 2')
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[0].querySelectorAll(".prose ol li").length'), 4)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[1].querySelectorAll(".prose h3").length'), 3)
+  assert.equal(await page.evaluate('document.querySelectorAll(".grade-details[open]").length'), 0)
+  assert.equal(await page.evaluate('document.querySelector(".grade-details summary span").textContent'), '1/4 项满足')
+  await page.evaluate('document.querySelector(".grade-details summary").click()')
+  assert.equal(await page.evaluate('document.querySelector(".grade-details").open'), true)
+  assert.equal(await page.evaluate('document.querySelector(".grade-criteria-list strong").textContent'), skill.criteria[0].description)
+  await page.evaluate('document.querySelector(".grade-details summary").click()')
+  const screenshotDirectory = path.join(ROOT, 'data/evals/ui')
+  fs.mkdirSync(screenshotDirectory, { recursive: true })
+  async function captureFeedback(name: string) {
+    const clip = await page.evaluate(`(()=>{const r=document.querySelectorAll('.message.grade')[1].getBoundingClientRect();return{x:r.left+scrollX-10,y:r.top+scrollY-10,width:r.width+20,height:r.height+20,scale:1}})()`)
+    const result = await page.command('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip })
+    fs.writeFileSync(path.join(screenshotDirectory, name), Buffer.from(result.data, 'base64'))
+  }
+  await captureFeedback('feedback-readable-desktop.png')
+  for (const width of [390, 320]) {
+    await page.command('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true })
+    assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true)
+    const code = await page.evaluate<string>('document.querySelectorAll(".message.grade")[1].querySelector("pre code").textContent')
+    assert.ok(code.includes('ZREVRANGE leaderboard 0 99 WITHSCORES'))
+    if (width === 390) await captureFeedback('feedback-readable-mobile.png')
+  }
+  await page.evaluate('document.querySelector("#refresh-study").click()')
+  await page.wait('document.querySelectorAll(".message.grade").length === 2')
+  assert.deepEqual(app.system.repository.read('alpha'), before)
+  assert.equal(app.system.usageLedger.read().length, 0)
 })
 
 it('已保存的双转义教学活动显示为段落、列表和引用，刷新不改写原文', { skip: !hasChrome }, async (t) => {

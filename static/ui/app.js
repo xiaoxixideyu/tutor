@@ -4,7 +4,7 @@
   const rail = document.getElementById('rail'),
     nav = document.getElementById('course-nav')
   const esc = (value) => window.TutorDom.esc(value),
-    md = (value) => window.TutorMd.toHtml(value)
+    md = (value) => '<div class="prose">' + window.TutorMd.toHtml(value, { readable: true }) + '</div>'
   const uid = () => crypto.randomUUID()
   const kinds = {
     explanation: '看懂原理',
@@ -632,16 +632,28 @@
     }
     if (event.type === 'answer_graded') {
       const grade = event.data.grade
+      const criteria = grade.criteria ?? [],
+        descriptions = new Map(current.skills.flatMap((skill) => skill.criteria.map((item) => [item.id, item.description])))
       node = window.TutorDom.el(
         '<div class="message grade ' +
           (grade.correct ? '' : 'incomplete') +
-          '"><div class="grade-head">' +
-          (grade.correct ? '✓ 本次要求已满足' : '继续把这个点弄清楚') +
-          ' · ' +
+          '"><div class="grade-head"><span class="grade-title">' +
+          (grade.correct ? '✓ 本次要求已满足' : '本次作答还需完善') +
+          '</span><span class="grade-score"><span>本次得分</span><strong>' +
           Math.round(grade.score * 100) +
-          '%</div>' +
+          '%</strong></span></div>' +
           md(grade.feedback) +
-          '<small>' +
+          (criteria.length
+            ? '<details class="grade-details"><summary>查看评分依据<span>' +
+              criteria.filter((item) => item.met).length + '/' + criteria.length +
+              ' 项满足</span></summary><ul class="grade-criteria-list">' +
+              criteria.map((item) =>
+                '<li><div class="grade-criterion-head"><span class="criterion-state ' + (item.met ? 'met' : 'unmet') + '">' +
+                (item.met ? '已满足' : '待完善') + '</span><strong>' + esc(descriptions.get(item.id) ?? '本题要求') +
+                '</strong></div><p>' + esc(item.note) + '</p></li>',
+              ).join('') + '</ul></details>'
+            : '') +
+          '<small class="grade-evidence-note">' +
           esc(
             event.data.independent ? '本次保留为独立作答证据。' : '本次是练习证据，掌握判断还需要独立验证。',
           ) +

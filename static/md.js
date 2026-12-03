@@ -60,7 +60,71 @@
     )
   }
 
-  function renderBlocks(lines) {
+  function maskLiterals(source) {
+    // 分段只观察正文标点，不切开代码或引号里的例子；输出始终取自原文。
+    return source.replace(
+      /(`+)[\s\S]*?\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』/g,
+      (part) => ' '.repeat(part.length),
+    )
+  }
+
+  function paragraphParts(source) {
+    if (source.length < 180) return [source]
+    const masked = maskLiterals(source),
+      parts = [],
+      transition = /^(?:首先[，,：:]|其次[，,：:]|最后[，,：:]|另外[，,：:]|此外[，,：:]|建议|下一步[：:]|接下来[，,：:]|请先)/
+    let start = 0
+    for (const match of masked.matchAll(/[。！？][ \t]*/g)) {
+      const end = match.index + match[0].length,
+        nextSection = transition.test(masked.slice(end))
+      if (end >= source.length || (!nextSection && (end - start < 140 || source.length - end < 32))) continue
+      parts.push(source.slice(start, end))
+      start = end
+    }
+    parts.push(source.slice(start))
+    return parts
+  }
+
+  function paragraphs(source) {
+    return paragraphParts(source)
+      .filter((part) => part.trim())
+      .map((part) => '<p>' + inlineText(part) + '</p>')
+      .join('\n')
+  }
+
+  function inlineNumberedItems(source) {
+    if (source.length < 180) return []
+    const items = [...maskLiterals(source).matchAll(/(^|[：:；;。][ \t]*|[ \t]+)([1-9]\d?)([)）]|[.、](?=[ \t]))[ \t]*/g)]
+    // 仅把从 1 开始的连续编号提升为列表，版本号、单个序号不作为列表。
+    return items.length >= 2 && items.every((item, index) => Number(item[2]) === index + 1) ? items : []
+  }
+
+  function readableParagraph(source) {
+    if (source.length < 180) return '<p>' + inlineText(source) + '</p>'
+    const items = inlineNumberedItems(source)
+    if (!items.length) return paragraphs(source)
+    const markerStart = (item) => item.index + item[1].length
+    const out = [paragraphs(source.slice(0, markerStart(items[0]))), '<ol>']
+    let afterword = ''
+    items.forEach((item, index) => {
+      const start = item.index + item[0].length,
+        end = index + 1 < items.length ? markerStart(items[index + 1]) : source.length
+      let content = source.slice(start, end)
+      if (index === items.length - 1) {
+        const advice = maskLiterals(content).match(/[。！？][ \t]*(?=建议|下一步[：:]|接下来[，,：:]|请先)/)
+        if (advice) {
+          const boundary = advice.index + advice[0].length
+          afterword = content.slice(boundary)
+          content = content.slice(0, boundary)
+        }
+      }
+      out.push('<li>' + paragraphs(content) + '</li>')
+    })
+    out.push('</ol>', paragraphs(afterword))
+    return out.filter(Boolean).join('\n')
+  }
+
+  function renderBlocks(lines, options = {}) {
     const out = []
     for (let index = 0; index < lines.length; ) {
       const line = lines[index]
@@ -98,13 +162,36 @@
       }
       const item = listItem(line)
       if (item) {
+        if (options.readable && inlineNumberedItems(line).length) {
+          out.push(readableParagraph(line))
+          index++
+          continue
+        }
         const start = item.type === 'ol' && item.start !== 1 ? ' start="' + item.start + '"' : ''
         out.push('<' + item.type + start + '>')
         while (index < lines.length) {
           const next = listItem(lines[index])
           if (!next || next.type !== item.type) break
-          out.push('<li>' + inlineText(next.content) + '</li>')
+          const indent = lines[index].length - next.content.length,
+            content = [next.content]
           index++
+          for (;;) {
+            let following = index
+            while (following < lines.length && !lines[following].trim()) following++
+            const continuation = lines[following]
+            if (continuation === undefined) break
+            // 缩进的段落、嵌套列表和代码仍属于当前条目。
+            if (continuation.startsWith(' '.repeat(indent))) {
+              if (following > index) content.push('')
+              index = following
+              content.push(lines[index++].slice(indent))
+              continue
+            }
+            // 空行分隔的同类条目仍保留在同一个列表中。
+            if (following > index && listItem(continuation)?.type === item.type) index = following
+            break
+          }
+          out.push('<li>' + (content.length === 1 ? inlineText(content[0]) : renderBlocks(content, options)) + '</li>')
         }
         out.push('</' + item.type + '>')
         continue
@@ -113,13 +200,17 @@
       index++
       while (index < lines.length && lines[index].trim() && !blockStart(lines[index]))
         paragraph.push(lines[index++])
-      out.push('<p>' + paragraph.map(inlineText).join('<br>') + '</p>')
+      out.push(
+        options.readable && paragraph.length === 1
+          ? readableParagraph(paragraph[0])
+          : '<p>' + paragraph.map(inlineText).join('<br>') + '</p>',
+      )
     }
     return out.join('\n')
   }
 
-  function toHtml(value) {
-    return renderBlocks(normalizeText(value).split('\n'))
+  function toHtml(value, options = {}) {
+    return renderBlocks(normalizeText(value).split('\n'), options)
   }
   window.TutorMd = { toHtml, inlineText, normalizeText }
 })()

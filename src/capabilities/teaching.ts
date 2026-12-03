@@ -154,7 +154,7 @@ export class TeachingCapabilities {
         criteria: semantic.criteria.map((item) =>
           allTests ? item : { ...item, met: false, note: item.note + '；输入输出检查未全部通过' },
         ),
-        feedback: semantic.feedback + '\n隔离执行：' + execution.passed + '/' + execution.total + ' 项检查通过。',
+        feedback: semantic.feedback + '\n\n### 运行检查\n\n' + execution.passed + '/' + execution.total + ' 项输入输出检查通过。',
       }
     }
     return this.validation.grade(state, question, answer)

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
-import { ESCAPED_LESSON } from './fixtures/markdown.ts'
+import { ESCAPED_LESSON, LEGACY_FEEDBACK, STRUCTURED_FEEDBACK } from './fixtures/markdown.ts'
 
 const browser = {
   TutorMd: undefined as unknown as {
     normalizeText(value: string): string
-    toHtml(value: string): string
+    toHtml(value: string, options?: { readable?: boolean }): string
     inlineText(value: string): string
   },
 }
@@ -64,4 +64,82 @@ it('没有文档换行迹象的转义说明不被解码，HTML 始终作为文�
   assert.equal(html.includes('<script>'), false)
   assert.equal(html.includes('<b>code</b>'), false)
   assert.ok(html.includes('&lt;script&gt;'))
+})
+
+it('旧反馈的连续编号显示为列表，建议单独成段且正文完整保留', () => {
+  const html = md.toHtml(LEGACY_FEEDBACK, { readable: true })
+  assert.equal((html.match(/<ol>/g) ?? []).length, 1)
+  assert.equal((html.match(/<li>/g) ?? []).length, 4)
+  assert.match(html, /<\/ol>\n<p>建议给出/)
+  const plain = html.replace(/<[^>]*>/g, '').replace(/&quot;/g, '"').replace(/\s+/g, '')
+  assert.equal(plain, LEGACY_FEEDBACK.replace(/[1-4]\)\s*/g, '').replace(/\s+/g, ''))
+  assert.equal((md.toHtml(LEGACY_FEEDBACK).match(/<p>/g) ?? []).length, 1)
+})
+
+it('长段落在完整句子和明确转折处换段，不切开引号与行内代码', () => {
+  const quote = '“1) 示例。2) 另一个示例。建议保留完整引用。”'
+  const literal = '`const steps = "1) first。2) second";`'
+  const source = '你已理解基本思路，但还需要分析并发场景。首先，' +
+    '本次操作必须校验 token，旧持有者不能删除或续期其他实例的锁。'.repeat(5) +
+    quote + literal + '其次，需要结合进程暂停的时序分析安全边界。' +
+    '恢复后的旧持有者必须重新确认租约，并处理重复执行带来的风险。'.repeat(4) +
+    '建议先画出 A 暂停、B 加锁、A 恢复的时序。'
+  const html = md.toHtml(source, { readable: true })
+  assert.ok((html.match(/<p>/g) ?? []).length >= 4)
+  assert.match(html, /<\/p>\n<p>首先/)
+  assert.match(html, /<\/p>\n<p>其次/)
+  assert.match(html, /<\/p>\n<p>建议/)
+  assert.ok(html.includes(quote))
+  assert.ok(html.includes('<code>const steps = &quot;1) first。2) second&quot;;</code>'))
+  assert.equal(html.includes('<ol>'), false)
+})
+
+it('已有结构的 Markdown、代码围栏和版本号不会被自动分段改写', () => {
+  assert.equal(md.toHtml(STRUCTURED_FEEDBACK, { readable: true }), md.toHtml(STRUCTURED_FEEDBACK))
+  const source = 'Redis 6.2+ 可以使用 ZRANGE。' + '请检查命令参数和过期设置，并逐项说明一致性约束。'.repeat(10) +
+    '\n\n```text\n' + '1) 不拆开代码。2) 仍是代码。'.repeat(15) + '\n```'
+  const html = md.toHtml(source, { readable: true })
+  assert.equal(html.includes('<ol>'), false)
+  assert.ok(html.includes('<pre><code>' + '1) 不拆开代码。2) 仍是代码。'.repeat(15) + '</code></pre>'))
+  assert.equal(md.toHtml('一段简短反馈。', { readable: true }), '<p>一段简短反馈。</p>')
+})
+
+it('列表中的空行、说明段落、嵌套要点和代码围栏保持同一层级', () => {
+  const source = [
+    '### 修正',
+    '',
+    '1. **保证原子性**',
+    '',
+    '   将增分和过期设置放在同一个事务中。',
+    '',
+    '   ```redis',
+    '   MULTI',
+    '   ZINCRBY leaderboard 10 user-42',
+    '   EXPIRE leaderboard 86400',
+    '   EXEC',
+    '   ```',
+    '',
+    '2. **说明边界**',
+    '   - 事务保证执行期间不会插入其他客户端的命令。',
+    '   - 运行时命令错误仍需单独处理。',
+    '',
+    '### 下一步',
+    '',
+    '完成一个具体方案。',
+  ].join('\n')
+  const html = md.toHtml(source, { readable: true })
+  assert.equal((html.match(/<ol>/g) ?? []).length, 1)
+  assert.equal((html.match(/<ul>/g) ?? []).length, 1)
+  assert.match(html, /<li><p><strong>保证原子性<\/strong><\/p>/)
+  assert.match(html, /<pre><code>MULTI\nZINCRBY leaderboard 10 user-42\nEXPIRE leaderboard 86400\nEXEC<\/code><\/pre>\n?<\/li>/)
+  assert.match(html, /<\/ol>\n<h3>下一步<\/h3>/)
+  assert.equal((md.toHtml(STRUCTURED_FEEDBACK).match(/<ol>/g) ?? []).length, 1)
+})
+
+it('一整段从序号开始的旧反馈也能展开为列表', () => {
+  const source = LEGACY_FEEDBACK.slice(LEGACY_FEEDBACK.indexOf('1)'))
+  const html = md.toHtml(source, { readable: true })
+  assert.ok(html.startsWith('<ol>'))
+  assert.equal((html.match(/<li>/g) ?? []).length, 4)
+  assert.match(html, /<\/ol>\n<p>建议给出/)
 })
