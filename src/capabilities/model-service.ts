@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { evaluateRational } from '../core/rational.ts'
 import { gradeObjective } from '../domain/evidence.ts'
+import { feedbackMarkdown, parseGradeFeedback } from '../domain/feedback.ts'
 import { digest, object, text, strings } from '../domain/validation.ts'
 import {
   domainAssert,
@@ -419,10 +420,11 @@ export class ContentValidation {
         '依据题目和验收标准评分，接受正确的不同方法。参考答案可能错误，应独立核对；不因缺少参考中的额外要求扣分。',
         '逐个返回题目声明的 criterionIds，不得遗漏或增加。met 表示该作答是否满足这项标准。',
         '给出具体反馈和必要的修正提示。分数仅描述本次作答，不宣称学生已掌握整项能力。',
-        'feedback 使用中文 Markdown，先用 1–2 句概括本次作答，再按需要使用 ### 做得好的地方、### 优先修正、### 下一步。简单作答用短段落即可，不强凑章节或重复同一结论。',
-        '并列优点用项目符号；修正点按影响排序，用编号列表，每项独立一行，以简短的加粗标题开头，接着说明具体问题、后果和修正方法。保留所有实质缺陷、必要条件和关键因果，不以精简为由删去。',
-        '每段只讨论一个要点，通常 2–4 句；命令、变量和短代码用反引号，多行示例用独立的代码围栏。下一步给一个具体可执行的动作，避免把结论、多个缺陷和建议挤在同一个段落。',
-        '只输出 JSON：{"score":0.0,"feedback":"Markdown 格式的具体反馈，段落之间使用换行","criteria":[{"id":"标准标识","met":true,"note":"依据"}]}',
+        '必须返回 feedbackSections 对象，不用一个 feedback 长字符串代替。summary 只用 1–2 句给出总体判断（最多 500 字符、单段），不夹带逐项分析；strengths 是具体优点数组，没有则为空。',
+        'improvements 是按影响排序的修正项数组，每项有简短 title、说明问题及后果的 reason、给出具体改法的 correction。每个问题独立一项，未满足验收标准时至少有一项；完全正确且无需修正时可为空。不强凑优点或重复同一问题。',
+        '保留所有实质缺陷、必要条件和关键因果，不以精简为由删去。nextStep 给一个具体可执行的动作。不要在字段里重复“做得好的地方”“优先修正”“下一步”等章节标题，也不要把多个问题塞进 summary。',
+        'strengths 各项、reason、correction 和 nextStep 可用 Markdown 短段落、列表和代码围栏。每段只讲一个要点，通常 2–4 句；命令、变量和短代码用反引号，多行示例用代码围栏。所有数组和字段都必须提供，无内容的数组用 []。',
+        '只输出 JSON：{"score":0.0,"feedbackSections":{"summary":"总体判断","strengths":["具体优点"],"improvements":[{"title":"问题标题","reason":"具体问题及后果","correction":"修改建议或示例"}],"nextStep":"一个具体行动"},"criteria":[{"id":"标准标识","met":true,"note":"依据"}]}',
       ].join('\n'),
       { goal: state.goal, skills: state.skills, question, answer, sources: this.context(state).sources },
       (value) => {
@@ -448,11 +450,15 @@ export class ContentValidation {
           'INVALID_GRADE',
           '评分标准与题目不一致',
         )
+        const feedbackSections = parseGradeFeedback(raw.feedbackSections)
+        domainAssert(criteria.every((item) => item.met) || feedbackSections.improvements.length > 0,
+          'INVALID_GRADE', '未满足验收标准的作答必须给出具体修正项')
         return {
           score: raw.score,
           correct: criteria.every((item) => item.met),
           criteria,
-          feedback: text(raw.feedback, '评分反馈', 4000),
+          feedbackSections,
+          feedback: feedbackMarkdown(feedbackSections),
         }
       },
     )

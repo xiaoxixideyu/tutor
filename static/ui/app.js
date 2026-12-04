@@ -4,7 +4,27 @@
   const rail = document.getElementById('rail'),
     nav = document.getElementById('course-nav')
   const esc = (value) => window.TutorDom.esc(value),
-    md = (value) => '<div class="prose">' + window.TutorMd.toHtml(value, { readable: true }) + '</div>'
+    md = (value, readable = true) => '<div class="prose">' + window.TutorMd.toHtml(value, { readable }) + '</div>'
+  function gradeFeedback(grade) {
+    const parts = grade.feedbackSections
+    if (!parts) return md(grade.feedback)
+    return '<div class="grade-feedback"><p class="grade-summary">' + window.TutorMd.inlineText(parts.summary) + '</p>' +
+      (parts.strengths.length
+        ? '<section class="grade-section"><h3>做得好的地方</h3><ul class="grade-strengths">' +
+          parts.strengths.map((item) => '<li>' + md(item, false) + '</li>').join('') + '</ul></section>'
+        : '') +
+      (parts.improvements.length
+        ? '<section class="grade-section"><h3>优先修正</h3><ol class="grade-improvements">' +
+          parts.improvements.map((item) => '<li><h4>' + window.TutorMd.inlineText(item.title) + '</h4>' +
+            md(item.reason, false) + '<div class="grade-correction"><span>修改建议</span>' +
+            md(item.correction, false) + '</div></li>').join('') + '</ol></section>'
+        : '') +
+      '<section class="grade-section"><h3>下一步</h3>' + md(parts.nextStep, false) + '</section>' +
+      (grade.execution
+        ? '<section class="grade-section"><h3>运行检查</h3><p>' + grade.execution.passed + '/' +
+          grade.execution.total + ' 项输入输出检查通过。</p></section>'
+        : '') + '</div>'
+  }
   const uid = () => crypto.randomUUID()
   const kinds = {
     explanation: '看懂原理',
@@ -642,7 +662,7 @@
           '</span><span class="grade-score"><span>本次得分</span><strong>' +
           Math.round(grade.score * 100) +
           '%</strong></span></div>' +
-          md(grade.feedback) +
+          gradeFeedback(grade) +
           (criteria.length
             ? '<details class="grade-details"><summary>查看评分依据<span>' +
               criteria.filter((item) => item.met).length + '/' + criteria.length +

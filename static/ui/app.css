@@ -840,6 +840,17 @@ button.secondary:hover {
   color: #61776a;
   font-weight: 600;
 }
+.prose .prose-chinese-list {
+  list-style: none;
+  padding-inline-start: 0;
+}
+.prose-chinese-list > li {
+  padding-inline-start: 0;
+}
+.prose-item-number {
+  color: #61776a;
+  font-weight: 600;
+}
 .prose li > p {
   margin: 8px 0;
 }
@@ -868,10 +879,62 @@ button.secondary:hover {
   overflow-wrap: normal;
   word-break: normal;
 }
-.grade > .prose > p:first-child {
+.grade-summary {
   font-size: 16px;
   font-weight: 500;
-  margin-bottom: 20px;
+  line-height: 1.85;
+}
+.grade-feedback {
+  max-inline-size: 42em;
+  overflow-wrap: anywhere;
+}
+.grade-feedback > .grade-summary {
+  margin: 0 0 22px;
+}
+.grade-section + .grade-section {
+  margin-top: 26px;
+}
+.grade-section > h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  color: var(--green);
+}
+.grade-strengths,
+.grade-improvements {
+  margin: 0;
+  padding-inline-start: 24px;
+}
+.grade-strengths > li,
+.grade-improvements > li {
+  padding-inline-start: 4px;
+}
+.grade-strengths > li + li {
+  margin-top: 12px;
+}
+.grade-improvements > li + li {
+  margin-top: 24px;
+}
+.grade-strengths > li::marker,
+.grade-improvements > li::marker {
+  color: #61776a;
+  font-weight: 600;
+}
+.grade-improvements h4 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--green);
+}
+.grade-correction {
+  margin-top: 12px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid #d8dfd2;
+}
+.grade-correction > span {
+  display: block;
+  font-size: 11px;
+  color: #61776a;
+  margin-bottom: 5px;
 }
 .grade-details {
   margin-top: 22px;

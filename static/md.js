@@ -94,21 +94,27 @@
 
   function inlineNumberedItems(source) {
     if (source.length < 180) return []
-    const items = [...maskLiterals(source).matchAll(/(^|[：:；;。][ \t]*|[ \t]+)([1-9]\d?)([)）]|[.、](?=[ \t]))[ \t]*/g)]
-    // 仅把从 1 开始的连续编号提升为列表，版本号、单个序号不作为列表。
-    return items.length >= 2 && items.every((item, index) => Number(item[2]) === index + 1) ? items : []
+    const masked = maskLiterals(source),
+      numbers = [...masked.matchAll(/(^|[：:；;。][ \t]*|[ \t]+)([1-9]\d?)([)）]|[.、](?=[ \t]))[ \t]*/g)]
+        .map((item) => ({ start: item.index + item[1].length, contentStart: item.index + item[0].length, number: Number(item[2]), chinese: false })),
+      chineseNumbers = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'],
+      chinese = [...masked.matchAll(/(^|[：:；;。！？][ \t]*|[ \t]+)第([一二三四五六七八九十]+)[，、：:][ \t]*/g)]
+        .map((item) => ({ start: item.index + item[1].length, contentStart: item.index + item[0].length, number: chineseNumbers.indexOf(item[2]) + 1, chinese: true }))
+    // 只处理从 1 开始的连续编号；中文标记仍保留原文，不猜测自然语言中的层级。
+    for (const items of [numbers, chinese])
+      if (items.length >= 2 && items.every((item, index) => item.number === index + 1)) return items
+    return []
   }
 
   function readableParagraph(source) {
     if (source.length < 180) return '<p>' + inlineText(source) + '</p>'
     const items = inlineNumberedItems(source)
     if (!items.length) return paragraphs(source)
-    const markerStart = (item) => item.index + item[1].length
-    const out = [paragraphs(source.slice(0, markerStart(items[0]))), '<ol>']
+    const out = [paragraphs(source.slice(0, items[0].start)), items[0].chinese ? '<ol class="prose-chinese-list">' : '<ol>']
     let afterword = ''
     items.forEach((item, index) => {
-      const start = item.index + item[0].length,
-        end = index + 1 < items.length ? markerStart(items[index + 1]) : source.length
+      const start = item.contentStart,
+        end = index + 1 < items.length ? items[index + 1].start : source.length
       let content = source.slice(start, end)
       if (index === items.length - 1) {
         const advice = maskLiterals(content).match(/[。！？][ \t]*(?=建议|下一步[：:]|接下来[，,：:]|请先)/)
@@ -118,7 +124,8 @@
           content = content.slice(0, boundary)
         }
       }
-      out.push('<li>' + paragraphs(content) + '</li>')
+      const label = item.chinese ? '<span class="prose-item-number">第' + ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'][item.number - 1] + '，</span>' : ''
+      out.push('<li>' + label + paragraphs(content) + '</li>')
     })
     out.push('</ol>', paragraphs(afterword))
     return out.filter(Boolean).join('\n')

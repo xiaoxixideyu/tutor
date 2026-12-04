@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
-import { ESCAPED_LESSON, LEGACY_FEEDBACK, STRUCTURED_FEEDBACK } from './fixtures/markdown.ts'
+import { ESCAPED_LESSON, LEGACY_FEEDBACK, LEGACY_CHINESE_FEEDBACK, STRUCTURED_FEEDBACK } from './fixtures/markdown.ts'
+import { feedbackMarkdown } from '../src/domain/feedback.ts'
+import { FEEDBACK_SECTIONS } from './fixtures/markdown.ts'
 
 const browser = {
   TutorMd: undefined as unknown as {
@@ -142,4 +144,30 @@ it('一整段从序号开始的旧反馈也能展开为列表', () => {
   assert.ok(html.startsWith('<ol>'))
   assert.equal((html.match(/<li>/g) ?? []).length, 4)
   assert.match(html, /<\/ol>\n<p>建议给出/)
+})
+
+it('中文连续编号分开显示且完整保留原文，不拆引用或跳号的自然语言', () => {
+  const html = md.toHtml(LEGACY_CHINESE_FEEDBACK, { readable: true })
+  assert.match(html, /<ol class="prose-chinese-list">/)
+  assert.equal((html.match(/<li>/g) ?? []).length, 3)
+  assert.match(html, /<li><span class="prose-item-number">第一，<\/span><p>对 AOF 的/)
+  assert.match(html, /<li><span class="prose-item-number">第三，<\/span><p>未提出主从/)
+  assert.match(html, /<\/ol>\n<p>建议补充/)
+  assert.equal(html.replace(/<[^>]*>/g, '').replace(/\s+/g, ''), LEGACY_CHINESE_FEEDBACK.replace(/\s+/g, ''))
+  const quoted = '示例：“第一，对照标准。第二，检查边界。”' + '正常解释，不应转为编号列表。'.repeat(20)
+  assert.equal(md.toHtml(quoted, { readable: true }).includes('<ol'), false)
+  const skipped = LEGACY_CHINESE_FEEDBACK.replace('第二，', '第五，')
+  assert.equal(md.toHtml(skipped, { readable: true }).includes('<ol'), false)
+})
+
+it('结构化反馈的兼容正文保留章节、独立问题项、修改建议和嵌套代码示例', () => {
+  const html = md.toHtml(feedbackMarkdown(FEEDBACK_SECTIONS), { readable: true })
+  assert.equal((html.match(/<h3>/g) ?? []).length, 3)
+  assert.equal((html.match(/<ol>/g) ?? []).length, 1)
+  const numbered = html.match(/<ol>[\s\S]*?<\/ol>/)?.[0] ?? ''
+  assert.equal((numbered.match(/<li>/g) ?? []).length, 3)
+  assert.match(html, /<strong>明确持久化的数据安全窗口<\/strong>/)
+  assert.match(html, /建议：/)
+  assert.match(html, /<pre><code>CONFIG GET appendfsync\nLASTSAVE<\/code><\/pre>/)
+  assert.match(html, /<\/ol>\n<h3>下一步<\/h3>/)
 })

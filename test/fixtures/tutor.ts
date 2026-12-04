@@ -149,7 +149,7 @@ export function scriptedTransport(
       return jsonReply(
         options.grade?.(request) ?? {
           score: 1,
-          feedback: '关键要求均满足',
+          feedbackSections: { summary: '关键要求均满足。', strengths: [], improvements: [], nextStep: '换一道题独立验证。' },
           criteria: JSON.parse(request.messages.at(-1)!.content!).question.criterionIds.map((id: string) => ({
             id,
             met: true,

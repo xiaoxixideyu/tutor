@@ -16,7 +16,12 @@ import {
 } from './fixtures/tutor.ts'
 import { browser, hasChrome } from './fixtures/browser.ts'
 import { judgmentFetch, noulReply } from './fixtures/judgment.ts'
-import { ESCAPED_LESSON, LEGACY_FEEDBACK, STRUCTURED_FEEDBACK } from './fixtures/markdown.ts'
+import {
+  ESCAPED_LESSON,
+  FEEDBACK_SECTIONS,
+  LEGACY_CHINESE_FEEDBACK,
+  LEGACY_FEEDBACK,
+} from './fixtures/markdown.ts'
 
 function longHistory(system: ReturnType<typeof systemFixture>['system']) {
   for (let index = 0; index < 18; index++)
@@ -437,7 +442,7 @@ it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触�
     title: '排行榜：积分更新与一致性',
     body: '分析排行榜方案，说明数据结构、增分与取榜命令，以及过期设置的原子性。',
     skillIds: [skill.id],
-    questions: [LEGACY_FEEDBACK, STRUCTURED_FEEDBACK].map((_, index) => ({
+    questions: [LEGACY_CHINESE_FEEDBACK, LEGACY_FEEDBACK, '结构化评分展示验证'].map((_, index) => ({
       id: 'q' + index,
       type: 'open',
       prompt: '请解释排行榜的实现与关键取舍。',
@@ -447,7 +452,7 @@ it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触�
       difficulty: 2,
     })),
   }), 'present', 1, 'display-test')
-  for (const [index, feedback] of [LEGACY_FEEDBACK, STRUCTURED_FEEDBACK].entries()) {
+  for (const [index, feedback] of [LEGACY_CHINESE_FEEDBACK, LEGACY_FEEDBACK, '结构化评分展示验证'].entries()) {
     const view = app.system.service.view('alpha')
     app.system.service.beginAnswer('alpha', {
       requestId: 'answer-' + index,
@@ -460,7 +465,8 @@ it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触�
     app.system.service.commitAnswer('alpha', 'answer-' + index, {
       score: 0.35,
       correct: false,
-      feedback,
+      feedback: typeof feedback === 'string' ? feedback : '',
+      ...(index === 2 ? { feedbackSections: FEEDBACK_SECTIONS, execution: { passed: 1, total: 2, results: [] } } : {}),
       criteria: skill.criteria.map((item, criterionIndex) => ({
         id: item.id,
         met: criterionIndex === 0,
@@ -477,19 +483,24 @@ it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触�
   })
   const page = await browser(t, 'http://127.0.0.1:' + (app.server.address() as { port: number }).port + '/app.html#/course/alpha')
   await page.command('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
-  await page.wait('document.querySelectorAll(".message.grade").length === 2')
-  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[0].querySelectorAll(".prose ol li").length'), 4)
-  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[1].querySelectorAll(".prose h3").length'), 3)
+  await page.wait('document.querySelectorAll(".message.grade").length === 3')
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[0].querySelectorAll(".prose-chinese-list li").length'), 3)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[1].querySelectorAll(".prose ol li").length'), 4)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[2].querySelectorAll(".grade-improvements > li").length'), 3)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[2].querySelectorAll(".grade-strengths > li").length'), 1)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[2].querySelector(".grade-summary").textContent'), FEEDBACK_SECTIONS.summary)
+  assert.equal(await page.evaluate('document.querySelectorAll(".message.grade")[2].querySelector(".grade-correction pre code").textContent.includes("CONFIG GET appendfsync")'), true)
+  assert.equal(await page.evaluate('getComputedStyle(document.querySelector(".message.grade .prose > p:first-child")).fontWeight'), '400')
   assert.equal(await page.evaluate('document.querySelectorAll(".grade-details[open]").length'), 0)
-  assert.equal(await page.evaluate('document.querySelector(".grade-details summary span").textContent'), '1/4 项满足')
-  await page.evaluate('document.querySelector(".grade-details summary").click()')
-  assert.equal(await page.evaluate('document.querySelector(".grade-details").open'), true)
-  assert.equal(await page.evaluate('document.querySelector(".grade-criteria-list strong").textContent'), skill.criteria[0].description)
-  await page.evaluate('document.querySelector(".grade-details summary").click()')
+  assert.equal(await page.evaluate('document.querySelectorAll(".grade-details summary span")[0].textContent'), '1/4 项满足')
+  await page.evaluate('document.querySelectorAll(".grade-details summary")[0].click()')
+  assert.equal(await page.evaluate('document.querySelectorAll(".grade-details")[0].open'), true)
+  assert.equal(await page.evaluate('document.querySelectorAll(".grade-criteria-list strong")[0].textContent'), skill.criteria[0].description)
+  await page.evaluate('document.querySelectorAll(".grade-details summary")[0].click()')
   const screenshotDirectory = path.join(ROOT, 'data/evals/ui')
   fs.mkdirSync(screenshotDirectory, { recursive: true })
   async function captureFeedback(name: string) {
-    const clip = await page.evaluate(`(()=>{const r=document.querySelectorAll('.message.grade')[1].getBoundingClientRect();return{x:r.left+scrollX-10,y:r.top+scrollY-10,width:r.width+20,height:r.height+20,scale:1}})()`)
+    const clip = await page.evaluate(`(()=>{const r=document.querySelectorAll('.message.grade')[2].getBoundingClientRect();return{x:r.left+scrollX-10,y:r.top+scrollY-10,width:r.width+20,height:r.height+20,scale:1}})()`)
     const result = await page.command('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip })
     fs.writeFileSync(path.join(screenshotDirectory, name), Buffer.from(result.data, 'base64'))
   }
@@ -497,12 +508,14 @@ it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触�
   for (const width of [390, 320]) {
     await page.command('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true })
     assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true)
-    const code = await page.evaluate<string>('document.querySelectorAll(".message.grade")[1].querySelector("pre code").textContent')
-    assert.ok(code.includes('ZREVRANGE leaderboard 0 99 WITHSCORES'))
+    const code = await page.evaluate<string>('document.querySelector(".grade-feedback pre code").textContent')
+    assert.ok(code.includes('CONFIG GET appendfsync'))
+    assert.ok(code.includes('LASTSAVE'))
+    assert.equal(await page.evaluate('document.querySelectorAll(".grade-feedback .grade-improvements > li").length'), 3)
     if (width === 390) await captureFeedback('feedback-readable-mobile.png')
   }
   await page.evaluate('document.querySelector("#refresh-study").click()')
-  await page.wait('document.querySelectorAll(".message.grade").length === 2')
+  await page.wait('document.querySelectorAll(".message.grade").length === 3')
   assert.deepEqual(app.system.repository.read('alpha'), before)
   assert.equal(app.system.usageLedger.read().length, 0)
 })

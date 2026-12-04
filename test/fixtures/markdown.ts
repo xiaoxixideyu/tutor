@@ -1,3 +1,5 @@
+import type { GradeFeedback } from '../../src/domain/model.ts'
+
 export const ESCAPED_LESSON =
   '接下来练交流里很关键的一步：**接住对方的话，再追问**。\\n\\n' +
   "一个简单结构是：\\n1. **回应对方信息**：That sounds busy. / That's nice! / Really?" +
@@ -30,3 +32,33 @@ export const STRUCTURED_FEEDBACK = [
   '补全“增分 → 设置过期 → 取前 100 名”的具体命令，并解释事务为何能避免只执行其中一步。示例中的 TTL 表示距最近一次更新的有效期。',
   '```redis\nMULTI\nZINCRBY leaderboard 10 user-42\nEXPIRE leaderboard 86400\nEXEC\nZREVRANGE leaderboard 0 99 WITHSCORES\n```',
 ].join('\n\n')
+
+export const FEEDBACK_SECTIONS: GradeFeedback = {
+  summary: '你已区分 RDB 快照和 AOF 日志，但持久化边界、复制作用与故障恢复方案还需完善。',
+  strengths: ['识别了 `RDB` 是时间点快照、`AOF` 是命令日志，并能比较恢复速度和丢失风险。'],
+  improvements: [
+    {
+      title: '明确持久化的数据安全窗口',
+      reason: '尚未说明 `appendfsync` 如何影响故障时的数据丢失窗口；RDB 是特定时点的二进制快照。',
+      correction: '分别解释 `always`、`everysec`、`no` 的刷盘策略，并注明 RDB 可能丢失上次快照后的写入。\n\n```redis\nCONFIG GET appendfsync\nLASTSAVE\n```',
+    },
+    {
+      title: '区分复制与持久化',
+      reason: '复制和本地持久化解决的问题不同，仅有副本无法保证所有故障情况下的数据安全。',
+      correction: '说明复制提供冗余与故障接管，持久化负责本地数据恢复，并明确各自的 RPO 边界。',
+    },
+    {
+      title: '补全自动故障转移与恢复演练',
+      reason: '当前方案缺少部署选择、主从提升、客户端重连及可验证的恢复流程。',
+      correction: '结合自动恢复需求选择 Sentinel 等方案，描述新主发现与客户端重连，并测量切换时间和数据丢失窗口。',
+    },
+  ],
+  nextStep: '画出“主节点故障 → 新主提升 → 客户端重连”的时序，并标注各阶段的数据安全边界。',
+}
+
+export const LEGACY_CHINESE_FEEDBACK =
+  '作答正确识别了 RDB 是时间点快照、AOF 是命令日志，并概括了二者恢复速度与数据丢失风险的差异，体现了对持久化机制的初步理解。但主要问题有三类：' +
+  '第一，对 AOF 的“逐条执行恢复”和“增量日志”表述不够严谨，且未说明 appendfsync（always/everysec/no）如何决定故障时可能丢失的数据窗口；RDB 也不是简单“内存拷贝”，而是 Redis 在特定时点生成的紧凑二进制快照。' +
+  '第二，完全没有说明复制与持久化的区别，也没有覆盖“最多可能丢多久的数据”这一问题对应的 RPO 边界。' +
+  '第三，未提出主从/Sentinel/Cluster 的具体选择、故障切换行为、客户端重连机制以及可验证的恢复演练方案。因此尚未满足题目要求。' +
+  '建议补充：分别说明 RDB 快照和 AOF 刷盘策略的数据安全窗口，描述 Sentinel 主从提升、客户端发现新主并重连的流程，并设计一致性检查、切换耗时与 RPO 测量。'

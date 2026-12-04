@@ -1,6 +1,7 @@
 import { digest, object, parseActivity, parseSkills, text } from '../domain/validation.ts'
 import { domainAssert, DomainError, type ActivityContent, type CourseState, type Grade } from '../domain/model.ts'
 import { gradeObjective } from '../domain/evidence.ts'
+import { feedbackMarkdown } from '../domain/feedback.ts'
 import { CourseService, addEvent } from '../application/course-service.ts'
 import { safeFetch } from '../runtime/url-safety.ts'
 import { htmlToText } from '../runtime/tools.ts'
@@ -146,15 +147,27 @@ export class TeachingCapabilities {
       const semantic = await this.validation.grade(state, question, answer)
       signal.throwIfAborted()
       const allTests = execution.passed === execution.total
+      const feedbackSections = semantic.feedbackSections && (allTests ? semantic.feedbackSections : {
+        ...semantic.feedbackSections,
+        summary: '程序未通过全部输入输出检查，本次作答还需完善。',
+        strengths: semantic.correct ? [] : semantic.feedbackSections.strengths,
+        improvements: [{
+          title: '修复未通过的运行检查',
+          reason: `${execution.passed}/${execution.total} 项输入输出检查通过。独立内容评阅：${semantic.feedbackSections.summary}`,
+          correction: '对照题目输入输出规范检查边界情况，修复程序后重新验证。',
+        }, ...semantic.feedbackSections.improvements],
+      })
       return {
         ...semantic,
+        ...(feedbackSections ? { feedbackSections } : {}),
         execution,
         correct: allTests && semantic.correct,
         score: allTests ? semantic.score : Math.min(semantic.score, execution.passed / execution.total),
         criteria: semantic.criteria.map((item) =>
           allTests ? item : { ...item, met: false, note: item.note + '；输入输出检查未全部通过' },
         ),
-        feedback: semantic.feedback + '\n\n### 运行检查\n\n' + execution.passed + '/' + execution.total + ' 项输入输出检查通过。',
+        feedback: (feedbackSections ? feedbackMarkdown(feedbackSections) : semantic.feedback) +
+          '\n\n### 运行检查\n\n' + execution.passed + '/' + execution.total + ' 项输入输出检查通过。',
       }
     }
     return this.validation.grade(state, question, answer)

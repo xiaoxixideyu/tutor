@@ -90,10 +90,18 @@ export interface CriterionResult {
   note: string
 }
 
+export interface GradeFeedback {
+  summary: string
+  strengths: string[]
+  improvements: { title: string; reason: string; correction: string }[]
+  nextStep: string
+}
+
 export interface Grade {
   score: number
   correct: boolean
   feedback: string
+  feedbackSections?: GradeFeedback
   criteria: CriterionResult[]
   execution?: {
     passed: number

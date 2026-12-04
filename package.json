@@ -10,6 +10,7 @@
   "scripts": {
     "agent": "node scripts/agent.mjs",
     "serve": "node scripts/agent.mjs serve",
+    "dev": "node --watch scripts/serve.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.ts",
     "typecheck": "tsc --noEmit && node scripts/check-syntax.mjs",
     "eval:agent": "node scripts/eval-agent.mjs"
