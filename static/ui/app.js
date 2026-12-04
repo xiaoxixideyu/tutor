@@ -785,6 +785,15 @@
   }
   function renderReply(interaction) {
     const feedback = interaction.kind === 'feedback'
+    const prompt = interaction.prompt ?? '',
+      renderedPrompt = prompt ? window.TutorMd.toHtml(prompt, { readable: true }) : '',
+      promptInTimeline = !!prompt &&
+        [...timeline.querySelectorAll('.message .prose')].some((node) => node.innerHTML === renderedPrompt),
+      promptMarkup = prompt
+        ? promptInTimeline
+          ? '<p class="reply-context-note">请直接回复上方导师消息。</p>'
+          : '<div class="question-prompt">' + md(prompt) + '</div>'
+        : ''
     const key = (feedback ? 'feedback:' : 'reply:') + current.id + ':' + interaction.key
     if (interactionPanel.dataset.key === key) {
       const error = interactionPanel.querySelector('.question-error')
@@ -802,7 +811,7 @@
       '<form class="question-card reply-card"><div class="question-meta"><span>' +
       (feedback ? '告诉导师你遇到的问题' : '回复导师') +
       '</span></div>' +
-      (interaction.prompt ? '<div class="question-prompt">' + md(interaction.prompt) + '</div>' : '') +
+      promptMarkup +
       '<textarea id="feedback-input" class="answer-box" rows="3" placeholder="' +
       (feedback ? '描述卡住的地方，导师会调整当前任务…' : '在这里回答导师的问题…') +
       '"></textarea><div class="question-actions">' +

@@ -100,6 +100,12 @@ it('导师中途澄清时只有回复入口，回复后才回到同一道题', {
   await app.system.wait('alpha')
   const page = await browser(t, base + '/app.html#/course/alpha')
   await page.wait('!!document.querySelector("#feedback-input")')
+  assert.equal(
+    await page.evaluate('[...document.querySelectorAll(".timeline .message .prose")].filter(node=>node.textContent==="你想用加法解决什么问题？").length'),
+    1,
+  )
+  assert.equal(await page.evaluate('!!document.querySelector(".reply-card .question-prompt")'), false)
+  assert.equal(await page.evaluate('document.querySelector(".reply-context-note").textContent'), '请直接回复上方导师消息。')
   assert.equal(await page.evaluate('!!document.querySelector("#answer-form")'), false)
   assert.equal(await page.evaluate('document.querySelectorAll(".interaction-surface textarea").length'), 1)
   await page.evaluate(
@@ -532,10 +538,11 @@ it('已保存的双转义教学活动显示为段落、列表和引用，刷新�
     criteria: [{ id: 'followup-structure', description: '回应、个人细节和相关追问完整', critical: true }],
   }
   app.system.service.updateCurriculum('alpha', { skills: [skill], reason: '显示验证' }, 'seed', 0)
+  const lessonBody = ESCAPED_LESSON + '\n\n**`MULTI/EXEC` 能隔离执行一组命令**，但运行时错误不会自动回滚。'
   const content = activity('', '', {
     kind: 'practice',
     title: '接住话轮：先回应，再具体追问',
-    body: ESCAPED_LESSON,
+    body: lessonBody,
     skillIds: ['followup'],
     questions: [
       {
@@ -562,12 +569,17 @@ it('已保存的双转义教学活动显示为段落、列表和引用，刷新�
     'http://127.0.0.1:' + (app.server.address() as { port: number }).port + '/app.html#/course/alpha',
   )
   await page.wait('!!document.querySelector(".message blockquote")')
+  assert.equal(await page.evaluate('document.querySelector(".message .prose strong code")?.textContent'), 'MULTI/EXEC')
+  assert.equal(
+    await page.evaluate('[...document.querySelectorAll(".message .prose strong")].find(node=>node.textContent==="MULTI/EXEC 能隔离执行一组命令")?.textContent'),
+    'MULTI/EXEC 能隔离执行一组命令',
+  )
   assert.equal(await page.evaluate('document.querySelectorAll(".message ol li").length'), 3)
   assert.equal(await page.evaluate('document.querySelectorAll(".message ul li").length'), 3)
   assert.equal(await page.evaluate('document.querySelector(".message").innerText.includes("\\\\n")'), false)
   await page.evaluate('document.querySelector("#refresh-study").click()')
   await page.wait('!!document.querySelector(".message blockquote")')
-  assert.equal(app.system.service.view('alpha').active!.body, ESCAPED_LESSON)
+  assert.equal(app.system.service.view('alpha').active!.body, lessonBody)
   assert.equal(app.system.repository.read('alpha').revision, revision)
   assert.equal(app.system.usageLedger.read().length, 0)
 })

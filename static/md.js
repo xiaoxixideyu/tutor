@@ -34,15 +34,17 @@
   function inlineText(value) {
     const source = String(value ?? ''),
       pattern = /(`+)([\s\S]*?)\1/g
-    let out = '',
-      cursor = 0,
-      match
-    while ((match = pattern.exec(source))) {
-      out += plainInline(source.slice(cursor, match.index))
-      out += '<code>' + escHtml(match[2].replace(/\n/g, ' ')) + '</code>'
-      cursor = pattern.lastIndex
-    }
-    return out + plainInline(source.slice(cursor))
+    const code = []
+    let marker = '\u0000TUTOR_INLINE_CODE'
+    while (source.includes(marker)) marker += '\u0000'
+    const protectedSource = source.replace(pattern, (_, _fence, content) => {
+      const index = code.push('<code>' + escHtml(content.replace(/\n/g, ' ')) + '</code>') - 1
+      return marker + index + '\u0000'
+    })
+    return plainInline(protectedSource).replace(
+      /\u0000TUTOR_INLINE_CODE\u0000*(\d+)\u0000/g,
+      (_, index) => code[Number(index)] ?? '',
+    )
   }
 
   function listItem(line) {

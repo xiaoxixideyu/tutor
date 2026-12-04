@@ -58,6 +58,20 @@ it('代码中的换行转义、粗体标记、Windows 路径和数学命令保�
   assert.equal(html.includes('<strong>literal</strong>'), false)
 })
 
+it('加粗可以跨行内代码，代码中的标记仍按字面显示', () => {
+  const source = [
+    '- **`MULTI/EXEC` 能隔离执行一组命令**，但运行时错误不会自动回滚；需要条件判断时可配合 `WATCH`。',
+    '- **`SET key <token> NX PX <ttl>` 获取锁**，释放时用 `Lua` 校验 token。',
+    '- `**literal bold**` 保留代码中的星号。',
+  ].join('\n')
+  const html = md.toHtml(source)
+  assert.match(html, /<li><strong><code>MULTI\/EXEC<\/code> 能隔离执行一组命令<\/strong>，但运行时错误不会自动回滚；需要条件判断时可配合 <code>WATCH<\/code>。<\/li>/)
+  assert.match(html, /<strong><code>SET key &lt;token&gt; NX PX &lt;ttl&gt;<\/code> 获取锁<\/strong>，释放时用 <code>Lua<\/code>/)
+  assert.match(html, /<code>\*\*literal bold\*\*<\/code>/)
+  assert.equal(html.replace(/<code>[\s\S]*?<\/code>/g, '').includes('**'), false)
+  assert.equal(md.inlineText('**`MULTI/EXEC` 能隔离执行一组命令**'), '<strong><code>MULTI/EXEC</code> 能隔离执行一组命令</strong>')
+})
+
 it('没有文档换行迹象的转义说明不被解码，HTML 始终作为文本', () => {
   const literal = '解释字符 "\\n" 和 "\\r"，正则 `\\n`。'
   assert.equal(md.normalizeText(literal), literal)
