@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import type { CodeLanguage, Grade } from '../domain/model.ts'
 import { DomainError, domainAssert } from '../domain/model.ts'
 
@@ -136,18 +136,21 @@ function run(
       timedOut = true
       kill()
     }, timeout)
+    let checkingMemory = false,
+      closed = false
     const memory = setInterval(() => {
-      if (!child.pid) return
-      const measured = spawnSync('/bin/ps', ['-o', 'rss=', '-g', String(child.pid)], {
-        encoding: 'utf8',
-        timeout: 1000,
+      if (!child.pid || checkingMemory || closed) return
+      checkingMemory = true
+      execFile('/bin/ps', ['-o', 'rss=', '-g', String(child.pid)], { encoding: 'utf8', timeout: 1000 }, (err, stdout) => {
+        checkingMemory = false
+        if (closed || err) return
+        const processes = (stdout ?? '').trim().split(/\s+/).filter(Boolean).map(Number)
+        const limit = extraEnv.GOOS ? 512 * 1024 : 256 * 1024
+        if (processes.length > 12 || processes.reduce((sum, value) => sum + value, 0) > limit) {
+          resourceLimit = true
+          kill()
+        }
       })
-      const processes = (measured.stdout ?? '').trim().split(/\s+/).filter(Boolean).map(Number)
-      const limit = extraEnv.GOOS ? 512 * 1024 : 256 * 1024
-      if (processes.length > 12 || processes.reduce((sum, value) => sum + value, 0) > limit) {
-        resourceLimit = true
-        kill()
-      }
     }, 250)
     const collect = (value: Buffer, stderr: boolean) => {
       if (stderr) error += value.toString('utf8')
@@ -161,12 +164,14 @@ function run(
     child.stderr.on('data', (value) => collect(value, true))
     child.stdin.on('error', () => {})
     child.on('error', (error) => {
+      closed = true
       clearTimeout(timer)
       clearInterval(memory)
       signal.removeEventListener('abort', abort)
       reject(error)
     })
     child.on('close', (code, exitSignal) => {
+      closed = true
       clearTimeout(timer)
       clearInterval(memory)
       signal.removeEventListener('abort', abort)
@@ -266,10 +271,12 @@ export class CodeSandbox {
       const results: SandboxResult['results'] = []
       for (const test of tests) {
         const outcome = await run('/usr/bin/sandbox-exec', args, test.input, directory, signal)
-        const passed = outcome.code === 0 && outcome.output.trim() === test.output.trim()
+        const actual = outcome.output.replace(/\r\n/g, '\n').trim()
+        const expected = test.output.replace(/\r\n/g, '\n').trim()
+        const passed = outcome.code === 0 && actual === expected
         results.push({
           passed,
-          actual: outcome.output.trim(),
+          actual,
           expected: test.output,
           ...(outcome.code !== 0 ? { error: outcome.error || '程序退出码：' + outcome.code } : {}),
         })

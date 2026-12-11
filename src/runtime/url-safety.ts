@@ -31,19 +31,67 @@ function privateIPv4(address: string): boolean {
     || a >= 224
 }
 
+function parseIPv6Groups(address: string): number[] | undefined {
+  const bare = address.split('%')[0]!.toLowerCase()
+  const parts = bare.split('::')
+  if (parts.length > 2) return undefined
+  const expand = (segment: string): number[] | undefined => {
+    if (!segment) return []
+    const items = segment.split(':')
+    const out: number[] = []
+    for (let i = 0; i < items.length; i++) {
+      const token = items[i]!
+      if (token.includes('.')) {
+        if (i !== items.length - 1) return undefined
+        const octets = token.split('.').map(Number)
+        if (octets.length !== 4 || octets.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) return undefined
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return undefined
+        out.push(Number.parseInt(token, 16))
+      }
+    }
+    return out
+  }
+  const head = expand(parts[0]!)
+  const tail = parts.length === 2 ? expand(parts[1]!) : []
+  if (!head || !tail) return undefined
+  if (parts.length === 1) return head.length === 8 ? head : undefined
+  const missing = 8 - head.length - tail.length
+  if (missing < 1) return undefined
+  return [...head, ...new Array<number>(missing).fill(0), ...tail]
+}
+
+function groupsToIPv4(hi: number, lo: number): string {
+  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`
+}
+
 function privateIPv6(address: string): boolean {
-  const lower = address.toLowerCase()
-  if (lower === '::' || lower === '::1') return true
-  if (lower.startsWith('::ffff:')) return privateIPv4(lower.slice('::ffff:'.length))
-  // IPv4-compatible（::/96，如 ::127.0.0.1、::7f00:1）同样指向本机/内网，必须拦截。
-  if (lower.startsWith('::')) return true
-  // fc00::/7 唯一本地地址；fe00::/9 链路本地与站点本地；ff00::/8 组播。
-  return lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe')
-    || lower.startsWith('ff')
+  const groups = parseIPv6Groups(address)
+  if (!groups) return true
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number, number, number, number, number, number, number, number,
+  ]
+  const zeroHead6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
+  // ::/128（未指定）、::1/128（回环）及 ::/96（旧 IPv4-compatible）全部拦截。
+  if (zeroHead6) return true
+  // ::ffff:0:0/96（IPv4-mapped IPv6，含展开形式 0:0:0:0:0:ffff:... 与十六进制形式 ::ffff:7f00:1）
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return privateIPv4(groupsToIPv4(g6, g7))
+  }
+  // 64:ff9b::/96 与 64:ff9b:1::/48（NAT64 翻译前缀）
+  if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)) {
+    return g2 === 0x0001 ? true : privateIPv4(groupsToIPv4(g6, g7))
+  }
+  // 100::/64（丢弃前缀）、2001:db8::/32（文档地址）
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true
+  if (g0 === 0x2001 && g1 === 0x0db8) return true
+  // fc00::/7 唯一本地地址；fe00::/8 含链路本地 fe80::/10 与站点本地 fec0::/10；ff00::/8 组播。
+  return (g0 & 0xfe00) === 0xfc00 || (g0 & 0xff00) === 0xfe00 || (g0 & 0xff00) === 0xff00
 }
 
 export function isPrivateAddress(address: string): boolean {
-  const family = net.isIP(address)
+  const family = net.isIP(address.split('%')[0]!)
   if (family === 4) return privateIPv4(address)
   if (family === 6) return privateIPv6(address)
   return true

@@ -1,12 +1,26 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { acquireCourseLock } from '../core/course-lock.ts'
+import { acquireCourseLock, CourseBusyError, type CourseLock } from '../core/course-lock.ts'
 import { DomainError, type ModelUsageEntry } from '../domain/model.ts'
 
 export interface UsageRecord extends ModelUsageEntry {
   courseId: string
   day: string
+}
+
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function acquireUsageLock(directory: string): CourseLock {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      return acquireCourseLock(directory, 'model-usage')
+    } catch (error) {
+      if (!(error instanceof CourseBusyError) || attempt === 9) throw error
+      Atomics.wait(SLEEP_BUFFER, 0, 0, 20)
+    }
+  }
+  throw new CourseBusyError('model-usage')
 }
 
 export class UsageLedger {
@@ -25,17 +39,30 @@ export class UsageLedger {
     }
   }
   record(record: UsageRecord): void {
-    const lock = acquireCourseLock(path.dirname(this.file), 'model-usage')
+    const lock = acquireUsageLock(path.dirname(this.file))
+    let temporary = ''
+    let fd: number | undefined
     try {
       const entries = this.read()
       const existing = entries.findIndex((item) => item.id === record.id)
       if (existing >= 0) entries[existing] = record
       else entries.push(record)
-      const temporary = this.file + '.' + randomUUID() + '.tmp'
+      temporary = this.file + '.' + randomUUID() + '.tmp'
       fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 })
-      fs.writeFileSync(temporary, JSON.stringify(entries.slice(-10000)), { mode: 0o600 })
+      fd = fs.openSync(temporary, 'wx', 0o600)
+      fs.writeFileSync(fd, JSON.stringify(entries.slice(-10000)))
+      fs.fsyncSync(fd)
+      fs.closeSync(fd)
+      fd = undefined
       fs.renameSync(temporary, this.file)
     } finally {
+      if (fd !== undefined) fs.closeSync(fd)
+      if (temporary)
+        try {
+          fs.unlinkSync(temporary)
+        } catch {
+          /* 已原子替换或未创建 */
+        }
       lock.release()
     }
   }

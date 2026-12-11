@@ -38,8 +38,14 @@ export function htmlToText(html: string): string {
   const withBreaks = withoutHidden.replace(/<\/(p|div|section|article|li|h[1-6]|tr|blockquote|pre)>/gi, '\n')
   const text = withBreaks.replace(/<[^>]+>/g, ' ')
   const decoded = text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (raw, entity: string) => {
-    if (entity.startsWith('#x') || entity.startsWith('#X')) return String.fromCodePoint(Number.parseInt(entity.slice(2), 16) || 32)
-    if (entity.startsWith('#')) return String.fromCodePoint(Number.parseInt(entity.slice(1), 10) || 32)
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16)
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10)
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw
+    }
     return ENTITIES[entity.toLowerCase()] ?? raw
   })
   return decoded
@@ -336,8 +342,9 @@ export function createResearchTools(settings: SearchSettings, onNotice: (message
         return { text: failure === 'argument' ? `参数未被搜索服务接受（可修正后重试）：${text}` : text || '（无文本结果）',
           isError: true, failure }
       } catch (error) {
+        if (signal.aborted) throw error
         const message = error instanceof Error ? error.message : String(error)
-        return { text: `搜索服务调用失败：${message}`, isError: true, failure: 'service' }
+        return { text: `搜索服务调用失败：${message}`, isError: true, failure: classifyToolError(message) }
       }
     },
     async close(): Promise<void> {

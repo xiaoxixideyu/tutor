@@ -27,7 +27,7 @@
 
   function plainInline(value) {
     return escHtml(value)
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, '<strong>$1</strong>')
       .replace(/\[资料[:：](\d+)\]/g, '<sup class="cite">[资料:$1]</sup>')
   }
 

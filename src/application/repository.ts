@@ -33,6 +33,7 @@ function atomicJson(file: string, value: unknown): void {
 export class CourseRepository {
   readonly root: string
   private readonly cache = new Map<string, { stamp: string; state: CourseState }>()
+  private readonly assetCache = new Map<string, { stamp: string; value: unknown }>()
   private readonly options: CourseRepositoryOptions
 
   constructor(root: string, options: CourseRepositoryOptions = {}) {
@@ -153,6 +154,20 @@ export class CourseRepository {
   asset<T>(courseId: string, hash: string): T {
     domainAssert(/^[a-f0-9]{64}$/.test(hash), 'INVALID_ASSET', '内容引用不合法', 500)
     const file = path.join(this.directory(courseId), 'assets', hash + '.json')
+    let stat: fs.BigIntStats
+    try {
+      stat = fs.statSync(file, { bigint: true })
+    } catch {
+      throw new DomainError('INVALID_ASSET', '学习内容或原始证据无法读取', 500)
+    }
+    const stamp = [stat.mtimeNs, stat.ino, stat.size].join(':')
+    const cacheKey = courseId + ':' + hash
+    const cached = this.assetCache.get(cacheKey)
+    if (cached?.stamp === stamp) {
+      this.assetCache.delete(cacheKey)
+      this.assetCache.set(cacheKey, cached)
+      return structuredClone(cached.value) as T
+    }
     let value: unknown
     try {
       value = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -160,7 +175,9 @@ export class CourseRepository {
       throw new DomainError('INVALID_ASSET', '学习内容或原始证据无法读取', 500)
     }
     domainAssert(digest(value) === hash, 'INVALID_ASSET', '内容或证据发生了未登记的变化', 500)
-    return value as T
+    if (this.assetCache.size >= 512) this.assetCache.delete(this.assetCache.keys().next().value!)
+    this.assetCache.set(cacheKey, { stamp, value })
+    return structuredClone(value) as T
   }
 
   transact<T>(
@@ -211,6 +228,8 @@ export class CourseRepository {
       domainAssert(this.exists(courseId), 'COURSE_NOT_FOUND', '课程不存在', 404)
       fs.rmSync(this.directory(courseId), { recursive: true, force: true })
       this.cache.delete(courseId)
+      const prefix = courseId + ':'
+      for (const key of this.assetCache.keys()) if (key.startsWith(prefix)) this.assetCache.delete(key)
     } finally {
       lock.release()
     }

@@ -339,3 +339,41 @@ it('画像假设和多项能力评定作为一次更新提交，任一不合法�
   assert.equal(changed.state.judgments.addition.status, 'needs_evidence')
   assert.equal(changed.state.revision, before.revision + 1)
 })
+
+it('同一活动内重复题不计为新的独立证据；提交后清理草稿且草稿保留缩进与换行', (t) => {
+  const { service, repository } = setup(t)
+  const content = activity('2+3=?', '5')
+  content.questions.push({ ...content.questions[0], id: 'q2' })
+  present(service, 'alpha', content)
+  const view = service.view('alpha')
+  const indented = '  if True:\n    print(5)\n'
+  service.saveDraft('alpha', { activityId: view.active!.id, questionId: 'q1', answer: indented, draftVersion: 0 })
+  assert.equal(service.view('alpha').active!.draft!.text, indented)
+  submit(service, 'alpha', '5', 'first-q')
+  assert.equal(repository.readDraft('alpha', view.active!.id, 'q1').text, '')
+  submit(service, 'alpha', '5', 'second-q')
+  const answers = repository.read('alpha').evidence.filter((item) => item.kind === 'answer')
+  assert.equal(answers.length, 2)
+  assert.equal(answers[0].exposureCount, 1)
+  assert.equal(answers[0].independent, true)
+  assert.equal(answers[1].exposureCount, 2)
+  assert.equal(answers[1].independent, false)
+})
+
+it('observation 按本地日历日汇总当日投入时间与剩余天数，非法课程标识返回 400 DomainError', (t) => {
+  const { service, setDay } = setup(t)
+  setDay('2026-11-24')
+  assert.throws(() => service.create({ id: '../evil', goal: '非法路径' }), { code: 'INVALID_ID', status: 400 })
+  const withDeadline = service.create({ id: 'dated', goal: '掌握加法', deadline: '2026-11-30' })
+  service.updateCurriculum(withDeadline.id, { skills: [SKILL], reason: '测试' }, 's1', 0)
+  present(service, withDeadline.id, activity('', '', { kind: 'explanation', questions: [] }))
+  service.beginTurn(withDeadline.id, {
+    requestId: 'read-explain',
+    intent: 'learn',
+    message: '',
+    activeMs: 1000,
+  })
+  const obs = service.observation(withDeadline.id)
+  assert.ok(obs.time.todayActiveMinutes > 0)
+  assert.equal(obs.time.deadlineDays, 6)
+})

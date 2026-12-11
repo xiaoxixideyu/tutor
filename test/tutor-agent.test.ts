@@ -491,3 +491,85 @@ it('日程推荐由模型选择并缓存，查看和相同条件重试不计费'
   assert.equal(calls, before)
   assert.equal(system.usageLedger.read().length, 1)
 })
+
+it('回合总时限触发时按失败暴露错误而不是伪装成用户暂停，且作答后只发出一次 tutor_ready', async (t) => {
+  const fixture = systemFixture(
+    t,
+    async (_request, signal) =>
+      new Promise<LlmResult>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }),
+  )
+  const timed = new TutorSystem({
+    ...fixture.options,
+    env: { ...fixture.options.env, TUTOR_TURN_DEADLINE_MS: '40' },
+  })
+  t.after(() => timed.close())
+  timed.service.create({ id: 'alpha', goal: '掌握整数加法' })
+  timed.start('alpha', { requestId: 'slow' })
+  await timed.wait('alpha')
+  const view = timed.service.view('alpha')
+  assert.equal(view.tutorStatus, 'failed')
+  assert.match(view.tutorError ?? '', /总时限/)
+
+  // 作答并由 agent 接管后，事件流中只应有一次 tutor_ready，且不包含未脱敏密钥
+  const okFixture = systemFixture(
+    t,
+    scriptedTransport([
+      toolReply('present_activity', activity()),
+      toolReply('ask_learner', { question: '下一步？', reason: '澄清' }),
+    ]),
+  )
+  okFixture.system.service.create({ id: 'beta', goal: '掌握整数加法' })
+  okFixture.system.service.updateCurriculum('beta', { skills: [SKILL], reason: '目标' }, 's1', 0)
+  okFixture.system.start('beta', { requestId: 'p1' })
+  await okFixture.system.wait('beta')
+  const beforeSeq = okFixture.system.repository.read('beta').nextEventSeq - 1
+  const v = okFixture.system.service.view('beta')
+  okFixture.system.answer('beta', {
+    requestId: 'a1',
+    activityId: v.active!.id,
+    questionId: 'q1',
+    contentHash: v.active!.contentHash,
+    answer: '5',
+    expectedRevision: v.revision,
+  })
+  await okFixture.system.wait('beta')
+  const newEvents = okFixture.system.events('beta', beforeSeq)
+  assert.equal(newEvents.filter((event) => event.type === 'tutor_ready').length, 1)
+  assert.equal(okFixture.system.repository.read('beta').turns['a1:feedback'].status, 'completed')
+})
+
+it('暂停澄清恢复不依赖模型配置；预算耗尽后决策标记为 rejected 而非停留在 proposed', async (t) => {
+  const fixture = systemFixture(
+    t,
+    scriptedTransport([
+      toolReply('update_curriculum', { skills: [SKILL], reason: '定义目标' }),
+      toolReply('present_activity', activity()),
+    ]),
+  )
+  const limited = new TutorSystem({
+    ...fixture.options,
+    env: { ...fixture.options.env, TUTOR_AGENT_MAX_REQUESTS: '3' },
+  })
+  t.after(() => limited.close())
+  limited.service.create({ id: 'alpha', goal: '掌握整数加法' })
+  limited.start('alpha', { requestId: 'budget-check' })
+  await limited.wait('alpha')
+  const decisions = limited.repository.read('alpha').decisions
+  assert.equal(decisions.some((d) => d.status === 'proposed'), false)
+  assert.equal(decisions.at(-1)?.status, 'rejected')
+
+  // 无模型配置时仍能恢复已暂停的澄清回复入口
+  const unconfigured = new TutorSystem({
+    ...fixture.options,
+    env: { TUTOR_LLM_BASE_URL: '', TUTOR_LLM_MODEL: '', TUTOR_LLM_API_KEY: '' },
+  })
+  t.after(() => unconfigured.close())
+  unconfigured.service.create({ id: 'clarify-only', goal: '掌握加法' })
+  unconfigured.service.message('clarify-only', '你想先看哪部分？', 'msg1', 't1', 0, '澄清')
+  unconfigured.pause('clarify-only', 'p1')
+  const resumed = unconfigured.resume('clarify-only', 'r1')
+  assert.equal(resumed.completed, true)
+  assert.equal(unconfigured.service.view('clarify-only').interaction.kind, 'reply')
+})

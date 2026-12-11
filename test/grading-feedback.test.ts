@@ -1,8 +1,50 @@
 import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { parseGradeFeedback } from '../src/domain/feedback.ts'
+import { gradeObjective } from '../src/domain/evidence.ts'
+import { parseJson } from '../src/capabilities/model-service.ts'
+import { DomainError } from '../src/domain/model.ts'
 import { activity, SKILL, scriptedTransport, systemFixture, toolReply } from './fixtures/tutor.ts'
 import { FEEDBACK_SECTIONS } from './fixtures/markdown.ts'
+
+it('评分回放关联原活动和原题，切换活动或只加载评分事件时也不会串题或下发参考答案', (t) => {
+  const { system } = systemFixture(t, scriptedTransport([]))
+  system.service.create({ id: 'alpha', goal: '掌握整数加法' })
+  system.service.updateCurriculum('alpha', { skills: [SKILL], reason: '明确目标' }, 'seed', 0)
+  const content = activity()
+  content.questions.push({ ...content.questions[0], id: 'q2', type: 'open', prompt: '解释如何计算 5+6。', answer: '先合并两个数量，得到 11。' })
+  system.service.presentActivity('alpha', content, 'present', 1, 'seed')
+  for (const [index, answer] of ['5', '合并两个数量'].entries()) {
+    const view = system.service.view('alpha')
+    system.service.beginAnswer('alpha', {
+      requestId: 'answer-' + index, activityId: view.active!.id, questionId: content.questions[index].id,
+      contentHash: view.active!.contentHash, answer,
+    })
+    system.service.commitAnswer('alpha', 'answer-' + index, {
+      score: index === 0 ? 1 : 0.5, correct: index === 0, feedback: index === 0 ? '回答正确。' : '还需说明计算结果。',
+      criteria: [{ id: 'addition-result', met: index === 0, note: '本题要求' }],
+    })
+  }
+  // 新活动复用 q1 题号；反馈必须按活动和题号共同定位。
+  system.service.presentActivity('alpha', activity('新活动的题目', '1234567', { title: '新的活动' }), 'next', system.repository.read('alpha').revision, 'next')
+  const before = system.repository.read('alpha'),
+    calls = system.usageLedger.read().length,
+    grades = system.events('alpha', -1).filter((event) => event.type === 'answer_graded')
+  assert.equal(grades.length, 2)
+  for (const [index, event] of grades.entries()) {
+    assert.equal(event.data.activityTitle, content.title)
+    assert.equal(event.data.questionNumber, index + 1)
+    assert.equal(event.data.totalQuestions, 2)
+    const { answer: _answer, accept: _accept, tests: _tests, ...question } = content.questions[index]
+    assert.deepEqual(event.data.question, question)
+    assert.equal(event.data.answer, index === 0 ? '5' : '合并两个数量')
+  }
+  assert.equal((grades[0].data.grade as { score: number }).score, 1)
+  assert.equal((grades[1].data.grade as { score: number }).score, 0.5)
+  assert.deepEqual(system.events('alpha', grades[1].seq - 1).find((event) => event.type === 'answer_graded'), grades[1])
+  assert.deepEqual(system.repository.read('alpha'), before)
+  assert.equal(system.usageLedger.read().length, calls)
+})
 
 it('结构化反馈拒绝缺失、错误类型和超长字段，不能把一段文字冒充结构', () => {
   for (const value of [
@@ -118,4 +160,76 @@ it('代码运行失败时结构化总体判断与成绩一致，并保留独立�
   assert.equal(evidence.grade.feedbackSections!.strengths.length, 0)
   assert.match(evidence.grade.feedbackSections!.improvements[0].reason, /关键要求均满足/)
   assert.match(evidence.grade.feedback, /运行检查/)
+})
+
+it('parseJson 支持嵌套代码围栏，并在畸形 JSON 时抛出 INVALID_MODEL_OUTPUT 以触发自动修复重试', async (t) => {
+  const nested = {
+    score: 0.5,
+    feedbackSections: {
+      summary: '核心逻辑需要修正。',
+      strengths: [],
+      improvements: [
+        {
+          title: '修正边界处理',
+          reason: '未处理空输入。',
+          correction: '使用如下示例：\n```go\npackage main\nfunc main() {}\n```',
+        },
+      ],
+      nextStep: '补充空输入检查后重测。',
+    },
+    criteria: [{ id: 'addition-result', met: false, note: '缺少边界检查' }],
+  }
+  const wrapped = '```json\n' + JSON.stringify(nested, null, 2) + '\n```'
+  assert.deepEqual(parseJson(wrapped), nested)
+  assert.throws(() => parseJson('{ broken json }'), (error: unknown) => {
+    return error instanceof DomainError && error.code === 'INVALID_MODEL_OUTPUT'
+  })
+
+  // 验证阅卷模型第一次返回畸形 JSON 时会触发重试而不是直接崩溃
+  let calls = 0
+  const { system } = systemFixture(t, async (request) => {
+    if (request.messages[0]?.content?.includes('独立阅卷员')) {
+      calls++
+      return {
+        finish: 'stop',
+        text: calls === 1 ? '```json\n{ "score": 0.5, broken }\n```' : wrapped,
+      }
+    }
+    if (request.messages[0]?.content?.includes('独立教学内容核查员')) {
+      return { finish: 'stop', text: JSON.stringify({ scope: 'pass', correctness: 'pass', issues: [], arithmetic: [] }) }
+    }
+    return toolReply('ask_learner', { question: '下一步怎么改？', reason: '等待修正' })
+  })
+  system.service.create({ id: 'alpha', goal: '掌握边界处理' })
+  system.service.updateCurriculum('alpha', { skills: [SKILL], reason: '测试' }, 'seed', 0)
+  const content = activity()
+  content.questions[0].type = 'open'
+  system.service.presentActivity('alpha', content, 'present', 1, 'seed')
+  const view = system.service.view('alpha')
+  system.answer('alpha', {
+    requestId: 'nested-fence',
+    activityId: view.active!.id,
+    questionId: 'q1',
+    contentHash: view.active!.contentHash,
+    answer: '我的作答',
+    expectedRevision: view.revision,
+  })
+  await system.wait('alpha')
+  assert.equal(calls, 2)
+  const evidence = system.repository.read('alpha').evidence.find((item) => item.kind === 'answer')
+  assert.ok(evidence && evidence.kind === 'answer')
+  assert.match(evidence.grade.feedbackSections!.improvements[0].correction, /```go/)
+})
+
+it('选择题判分接受与正确选项一致的字母加文本格式，拒绝自相矛盾的选项组合', () => {
+  const q = activity('2+3=?', 'A').questions[0]
+  q.type = 'choice'
+  q.choices = ['5', '6', '7', '8']
+  assert.equal(gradeObjective(q, 'A').correct, true)
+  assert.equal(gradeObjective(q, 'A. 5').correct, true)
+  assert.equal(gradeObjective(q, 'A) 5').correct, true)
+  assert.equal(gradeObjective(q, 'A · 5').correct, true)
+  assert.equal(gradeObjective(q, '5').correct, true)
+  assert.equal(gradeObjective(q, 'A. 6').correct, false)
+  assert.equal(gradeObjective(q, 'B. 5').correct, false)
 })

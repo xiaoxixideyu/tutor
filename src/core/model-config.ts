@@ -48,9 +48,9 @@ export function readModelEnvironment(
   const env = { ...inherited }
   const file = path.join(root, '.env')
   if (fs.existsSync(file))
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/)
-      if (match && !(match[1] in env)) env[match[1]] = match[2].replace(/^["']|["']$/g, '')
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/)
+      if (match && !(match[1] in env)) env[match[1]] = match[2].trim().replace(/^(['"])(.*)\1$/, '$2')
     }
   return env
 }

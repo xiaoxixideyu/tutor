@@ -5,6 +5,25 @@
     nav = document.getElementById('course-nav')
   const esc = (value) => window.TutorDom.esc(value),
     md = (value, readable = true) => '<div class="prose">' + window.TutorMd.toHtml(value, { readable }) + '</div>'
+  function gradeContext(data) {
+    const question = data.question
+    if (!question) return ''
+    const types = { choice: '单选题', numeric: '数值题', open: '开放题', code: '代码题' }
+    let answer = String(data.answer ?? '')
+    if (question.type === 'choice' && /^[A-Z]$/i.test(answer)) {
+      const choice = question.choices?.[answer.toUpperCase().charCodeAt(0) - 65]
+      if (choice !== undefined) answer = answer.toUpperCase() + ' · ' + choice
+    }
+    return '<div class="grade-context"><div class="grade-question-meta"><span class="grade-question-number">第 ' +
+      data.questionNumber + ' / ' + data.totalQuestions + ' 题 · ' + esc(types[question.type] ?? '作答') +
+      '</span><span class="grade-activity-title">' + esc(data.activityTitle) + '</span></div>' +
+      '<div class="grade-question">' + md(question.prompt) + '</div>' +
+      '<details class="grade-answer"><summary>查看我的作答</summary>' +
+      (question.type === 'code'
+        ? '<pre><code>' + esc(answer) + '</code></pre>'
+        : '<div class="grade-answer-text">' + esc(answer) + '</div>') +
+      '</details></div>'
+  }
   function gradeFeedback(grade) {
     const parts = grade.feedbackSections
     if (!parts) return md(grade.feedback)
@@ -22,7 +41,24 @@
       '<section class="grade-section"><h3>下一步</h3>' + md(parts.nextStep, false) + '</section>' +
       (grade.execution
         ? '<section class="grade-section"><h3>运行检查</h3><p>' + grade.execution.passed + '/' +
-          grade.execution.total + ' 项输入输出检查通过。</p></section>'
+          grade.execution.total + ' 项输入输出检查通过。</p>' +
+          (Array.isArray(grade.execution.results) && grade.execution.results.some((item) => !item.passed)
+            ? '<details class="grade-execution-details"><summary>查看未通过的用例详情</summary><ul class="grade-execution-list">' +
+              grade.execution.results
+                .map((item, index) =>
+                  item.passed
+                    ? ''
+                    : '<li><strong>用例 ' + (index + 1) + '</strong>' +
+                      (item.error
+                        ? '<p class="grade-execution-error">' + esc(item.error) + '</p>'
+                        : '<div class="grade-execution-diff"><span>预期：<code>' + esc(item.expected) +
+                          '</code></span><span>实际：<code>' + esc(item.actual) + '</code></span></div>') +
+                      '</li>',
+                )
+                .join('') +
+              '</ul></details>'
+            : '') +
+          '</section>'
         : '') + '</div>'
   }
   const uid = () => crypto.randomUUID()
@@ -55,7 +91,8 @@
     timeline = null,
     interactionPanel = null,
     profilePanel = null
-  const drafts = new Map(),
+  const tutorMessages = new WeakMap(),
+    drafts = new Map(),
     attempts = new Map(),
     draftVersions = new Map(),
     draftQueues = new Map(),
@@ -424,13 +461,22 @@
     const box = canvas.querySelector('#tutor-status'),
       anchor = canvas.querySelector('#tutor-status-anchor')
     if (!box || !anchor || !current) return
+    if (!isBusy()) {
+      if (box.classList.contains('floating')) {
+        box.classList.remove('floating')
+        box.style.left = ''
+        box.style.width = ''
+        anchor.style.minHeight = ''
+      }
+      return
+    }
     box.classList.remove('floating')
     box.style.left = ''
     box.style.width = ''
     anchor.style.minHeight = ''
     const height = box.offsetHeight,
       rect = anchor.getBoundingClientRect()
-    if (isBusy() && (rect.top < 8 || rect.top + height > window.innerHeight - 12)) {
+    if (rect.top < 8 || rect.top + height > window.innerHeight - 12) {
       anchor.style.minHeight = height + 18 + 'px'
       const panel = canvas.querySelector('.study-panel').getBoundingClientRect()
       box.style.left = Math.max(12, panel.left) + 'px'
@@ -633,6 +679,7 @@
           md(event.data.text) +
           '</div>',
       )
+      tutorMessages.set(node, event.data.text)
     }
     if (event.type === 'activity_presented') {
       node = window.TutorDom.el(
@@ -657,9 +704,9 @@
       node = window.TutorDom.el(
         '<div class="message grade ' +
           (grade.correct ? '' : 'incomplete') +
-          '"><div class="grade-head"><span class="grade-title">' +
-          (grade.correct ? '✓ 本次要求已满足' : '本次作答还需完善') +
-          '</span><span class="grade-score"><span>本次得分</span><strong>' +
+          '">' + gradeContext(event.data) + '<div class="grade-head"><span class="grade-title">' +
+          (grade.correct ? '✓ 本题要求已满足' : '本题作答还需完善') +
+          '</span><span class="grade-score"><span>本题得分</span><strong>' +
           Math.round(grade.score * 100) +
           '%</strong></span></div>' +
           gradeFeedback(grade) +
@@ -694,6 +741,8 @@
     }
     const id = current.id
     const elapsed = activeElapsed()
+    const prevStatus = current.tutorStatus,
+      prevServerBusy = current.serverBusy
     requestInFlight = true
     lastAction = 'message'
     interactionError = ''
@@ -720,6 +769,8 @@
       return true
     } catch (error) {
       if (current?.id !== id) return false
+      current.tutorStatus = prevStatus
+      current.serverBusy = prevServerBusy
       interactionError = error.message
       toast(error.message)
       await refreshCourse()
@@ -783,15 +834,85 @@
       return { kind: 'complete', message: '本次学习已结束', nextLabel: current.nextSuggestion?.label }
     return { kind: 'continue', label: current.active ? '看懂了，继续' : '继续学习', intent: 'learn' }
   }
+  function replyFields(questions, key) {
+    const fields = questions.map((question, index) => {
+      const fieldId = 'clarification-' + index,
+        choices = question.choices ?? [],
+        choice = (label, value) =>
+          '<label class="reply-choice"><input type="' + (question.multiple ? 'checkbox' : 'radio') +
+          '" name="' + fieldId + '" value="' + value + '"><span>' + esc(label) + '</span></label>'
+      const node = window.TutorDom.el(
+        '<fieldset class="reply-field"><legend>' + esc(question.prompt) + '</legend>' +
+        (choices.length
+          ? '<p class="reply-field-hint">' + (question.multiple ? '可多选' : '请选择一项') + '</p><div class="reply-choices">' +
+            choices.map((label, index) => choice(label, index)).join('') + choice('其他（自行填写）', 'other') +
+            '</div><div class="reply-custom" hidden><label for="' + fieldId + '-text">填写其他内容</label>'
+          : '<div class="reply-custom"><label for="' + fieldId + '-text">你的回答</label>') +
+        '<textarea id="' + fieldId + '-text" class="answer-box" maxlength="2000" rows="2" placeholder="' +
+        (choices.length ? '填写你的情况或偏好…' : '用自己的话说说…') + '"></textarea></div></fieldset>',
+      )
+      const text = node.querySelector('textarea'),
+        custom = node.querySelector('.reply-custom'),
+        inputs = [...node.querySelectorAll('input')]
+      const update = () => {
+        custom.hidden = choices.length > 0 && !inputs.some((input) => input.value === 'other' && input.checked)
+      }
+      return { question, choices, node, text, inputs, update }
+    })
+    const draftKey = 'tutor:reply-fields:' + key
+    let saved = drafts.get(draftKey)
+    try {
+      saved ??= JSON.parse(sessionStorage.getItem(draftKey) ?? 'null')
+    } catch {}
+    for (const field of fields) {
+      const value = saved?.[field.question.id]
+      field.text.value = typeof value?.text === 'string' ? value.text : ''
+      for (const input of field.inputs) input.checked = Array.isArray(value?.selected) && value.selected.includes(input.value)
+      field.update()
+    }
+    return {
+      fields,
+      remember() {
+        const value = Object.fromEntries(fields.map((field) => [field.question.id, {
+          selected: field.inputs.filter((input) => input.checked).map((input) => input.value),
+          text: field.text.value,
+        }]))
+        drafts.set(draftKey, value)
+        try { sessionStorage.setItem(draftKey, JSON.stringify(value)) } catch {}
+      },
+      message() {
+        return fields.map((field) => {
+          const selected = field.inputs.filter((input) => input.checked),
+            custom = !field.choices.length || selected.some((input) => input.value === 'other'),
+            answer = field.text.value.trim()
+          if ((field.choices.length && !selected.length) || (custom && !answer)) {
+            field.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+            if (custom) field.text.focus()
+            else field.inputs[0]?.focus()
+            throw new Error(custom ? '请填写“' + field.question.prompt + '”的回答。' : '请为“' + field.question.prompt + '”选择一项，或选择“其他”。')
+          }
+          const values = selected.filter((input) => input.value !== 'other').map((input) => field.choices[Number(input.value)])
+          if (custom) values.push(answer)
+          return field.question.prompt + '\n' + values.join('；')
+        }).join('\n\n')
+      },
+      clear() {
+        drafts.delete(draftKey)
+        try { sessionStorage.removeItem(draftKey) } catch {}
+      },
+    }
+  }
   function renderReply(interaction) {
-    const feedback = interaction.kind === 'feedback'
+    const feedback = interaction.kind === 'feedback',
+      questions = feedback ? [] : interaction.questions ?? [],
+      structured = questions.length > 0
     const prompt = interaction.prompt ?? '',
-      renderedPrompt = prompt ? window.TutorMd.toHtml(prompt, { readable: true }) : '',
+      // 按消息原文去重，避免 HTML 实体经浏览器解析后产生字符串差异。
       promptInTimeline = !!prompt &&
-        [...timeline.querySelectorAll('.message .prose')].some((node) => node.innerHTML === renderedPrompt),
+        [...timeline.children].some((node) => tutorMessages.get(node) === prompt),
       promptMarkup = prompt
         ? promptInTimeline
-          ? '<p class="reply-context-note">请直接回复上方导师消息。</p>'
+          ? '<p class="reply-context-note">' + (structured ? '请在下方选择或填写后提交。' : '请直接回复上方导师消息。') + '</p>'
           : '<div class="question-prompt">' + md(prompt) + '</div>'
         : ''
     const key = (feedback ? 'feedback:' : 'reply:') + current.id + ':' + interaction.key
@@ -812,9 +933,9 @@
       (feedback ? '告诉导师你遇到的问题' : '回复导师') +
       '</span></div>' +
       promptMarkup +
-      '<textarea id="feedback-input" class="answer-box" rows="3" placeholder="' +
+      (structured ? '<div class="reply-fields"></div>' : '<textarea id="feedback-input" class="answer-box" rows="3" maxlength="20000" placeholder="' +
       (feedback ? '描述卡住的地方，导师会调整当前任务…' : '在这里回答导师的问题…') +
-      '"></textarea><div class="question-actions">' +
+      '"></textarea>') + '<div class="question-actions">' +
       (feedback ? '<button type="button" class="cancel-feedback">返回当前任务</button>' : '<span></span>') +
       '<button type="submit" class="primary send-message" data-idle-label="' +
       (feedback ? '发送反馈 →' : '回复导师 →') +
@@ -822,25 +943,43 @@
       (feedback ? '发送反馈 →' : '回复导师 →') +
       '</button></div><div class="question-error" hidden></div></form>'
     const form = interactionPanel.querySelector('form'),
-      input = form.querySelector('textarea'),
+      fieldForm = structured ? replyFields(questions, key) : null,
+      input = structured ? null : form.querySelector('textarea'),
       error = form.querySelector('.question-error')
+    if (fieldForm) form.querySelector('.reply-fields').append(...fieldForm.fields.map((field) => field.node))
     const id = current.id
     let value = drafts.get(key) ?? ''
     try {
       value = value || sessionStorage.getItem('tutor:reply:' + key) || ''
     } catch {}
-    input.value = value
+    if (input) input.value = value
     error.textContent = interactionError
     error.hidden = !interactionError
     const remember = () => {
-      drafts.set(key, input.value)
-      try {
-        sessionStorage.setItem('tutor:reply:' + key, input.value)
-      } catch {}
+      if (fieldForm) fieldForm.remember()
+      else {
+        drafts.set(key, input.value)
+        try { sessionStorage.setItem('tutor:reply:' + key, input.value) } catch {}
+      }
       interactionError = ''
       error.hidden = true
     }
-    input.addEventListener('input', remember)
+    input?.addEventListener('input', remember)
+    if (fieldForm)
+      for (const field of fieldForm.fields) {
+        field.text.addEventListener('input', remember)
+        field.text.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault()
+            form.requestSubmit()
+          }
+        })
+        for (const choice of field.inputs)
+          choice.addEventListener('change', () => {
+            field.update()
+            remember()
+          })
+      }
     if (feedback)
       form.querySelector('.cancel-feedback').addEventListener('click', () => {
         remember()
@@ -852,7 +991,16 @@
     form.addEventListener('submit', async (event) => {
       event.preventDefault()
       if (isBusy()) return
-      const message = input.value.trim()
+      let message
+      try {
+        message = fieldForm ? fieldForm.message() : input.value.trim()
+        if (message.length > 20000) throw new Error('回复内容过长，请精简后再提交。')
+      } catch (failure) {
+        interactionError = failure.message
+        error.textContent = interactionError
+        error.hidden = false
+        return
+      }
       if (!message) {
         interactionError = '请填写你的回复。'
         error.textContent = '请填写你的回复。'
@@ -862,6 +1010,7 @@
       remember()
       if (await sendTurn(message)) {
         drafts.delete(key)
+        fieldForm?.clear()
         try {
           sessionStorage.removeItem('tutor:reply:' + key)
         } catch {}
@@ -872,7 +1021,7 @@
         }
       }
     })
-    input.addEventListener('keydown', (event) => {
+    input?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault()
         form.requestSubmit()
@@ -1120,16 +1269,20 @@
       textarea.value = saved || question.starterCode || ''
       answer = textarea.value
       textarea.addEventListener('input', () => remember(textarea.value))
-      if (question.type === 'code')
-        textarea.addEventListener('keydown', (event) => {
-          if (event.key === 'Tab') {
-            event.preventDefault()
-            const start = textarea.selectionStart,
-              end = textarea.selectionEnd
-            textarea.setRangeText('  ', start, end, 'end')
-            remember(textarea.value)
-          }
-        })
+      textarea.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault()
+          form.requestSubmit()
+          return
+        }
+        if (question.type === 'code' && event.key === 'Tab') {
+          event.preventDefault()
+          const start = textarea.selectionStart,
+            end = textarea.selectionEnd
+          textarea.setRangeText('  ', start, end, 'end')
+          remember(textarea.value)
+        }
+      })
     }
     form
       .querySelector('.hint-button')
@@ -1148,7 +1301,8 @@
       const previous = attempts.get(key),
         requestId = previous?.answer === answer ? previous.requestId : uid()
       attempts.set(key, { answer, requestId })
-      const id = current.id
+      const id = current.id,
+        prevServerBusy = current.serverBusy
       requestInFlight = true
       lastAction = 'answer'
       interactionError = ''
@@ -1176,6 +1330,7 @@
         await refreshCourse()
       } catch (error) {
         if (current?.id !== id) return
+        current.serverBusy = prevServerBusy
         interactionError = error.message
         errorBox.textContent = error.message
         errorBox.hidden = false
@@ -1340,6 +1495,12 @@
         if (value.type === 'tutor_ready' || value.type === 'tutor_failed') refreshNav()
       }
     }
+    source.onopen = () => {
+      if (phase === '连接正在恢复，学习记录仍在') {
+        phase = ''
+        status()
+      }
+    }
     source.onerror = () => {
       phase = '连接正在恢复，学习记录仍在'
       status()
@@ -1366,7 +1527,10 @@
     document
       .querySelectorAll('[data-nav]')
       .forEach((node) =>
-        node.classList.toggle('active', node.dataset.nav === (hash === 'courses' ? 'courses' : 'today')),
+        node.classList.toggle(
+          'active',
+          node.dataset.nav === (hash === 'courses' ? 'courses' : hash === '' ? 'today' : ''),
+        ),
       )
     loading()
     try {
@@ -1388,7 +1552,9 @@
       if (version === routeVersion) failure(error, () => route())
     }
   }
-  const timer = setInterval(status, 1000)
+  const timer = setInterval(() => {
+    if (isBusy()) status()
+  }, 1000)
   const summaryTimer = setInterval(() => {
     if (!document.hidden && !current && canvas.querySelector('.course-card')) refreshNav()
   }, 5000)

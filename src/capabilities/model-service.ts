@@ -26,16 +26,42 @@ export interface ModelServiceOptions {
 }
 
 export function parseJson(reply: string): unknown {
-  const fenced = reply.match(/(?:\x60\x60\x60|~~~)json\s*([\s\S]*?)(?:\x60\x60\x60|~~~)/i)
-  const candidate = fenced?.[1] ?? reply.trim()
-  try {
-    return JSON.parse(candidate)
-  } catch {
-    const start = candidate.indexOf('{'),
-      end = candidate.lastIndexOf('}')
-    if (start >= 0 && end > start) return JSON.parse(candidate.slice(start, end + 1))
-    throw new DomainError('INVALID_MODEL_OUTPUT', '模型未返回完整的结构化结果', 502)
+  const trimmed = reply.trim()
+  const tryParse = (candidate: string): { ok: true; value: unknown } | { ok: false } => {
+    try {
+      return { ok: true, value: JSON.parse(candidate) }
+    } catch {
+      return { ok: false }
+    }
   }
+  const direct = tryParse(trimmed)
+  if (direct.ok) return direct.value
+  // 匹配最外层代码围栏：不能用非贪婪匹配到第一个 ```，因为 JSON 字符串值里可能嵌套 Markdown 代码围栏。
+  const outerFence = trimmed.match(/^(?:\x60\x60\x60|~~~)(?:json)?\s*\n?([\s\S]*?)\n?(?:\x60\x60\x60|~~~)\s*$/i)
+  if (outerFence) {
+    const parsed = tryParse(outerFence[1].trim())
+    if (parsed.ok) return parsed.value
+  }
+  // 从整段回复提取最外层 JSON 对象（能跳过前后说明文字，也不被内部代码围栏截断）。
+  const start = trimmed.indexOf('{'),
+    end = trimmed.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    const sliced = tryParse(trimmed.slice(start, end + 1))
+    if (sliced.ok) return sliced.value
+  }
+  const fenced = trimmed.match(/(?:\x60\x60\x60|~~~)json\s*([\s\S]*)(?:\x60\x60\x60|~~~)/i)
+  if (fenced) {
+    const candidate = fenced[1].trim()
+    const parsed = tryParse(candidate)
+    if (parsed.ok) return parsed.value
+    const s = candidate.indexOf('{'),
+      e = candidate.lastIndexOf('}')
+    if (s >= 0 && e > s) {
+      const inner = tryParse(candidate.slice(s, e + 1))
+      if (inner.ok) return inner.value
+    }
+  }
+  throw new DomainError('INVALID_MODEL_OUTPUT', '模型未返回完整的结构化结果', 502)
 }
 
 export class ModelService {
@@ -312,8 +338,19 @@ export class ContentValidation {
                   const calculation = object(value, '算式')
                   const expression = text(calculation.expression, '算式', 256),
                     declared = text(calculation.result, '结果', 256)
+                  let left: string, right: string
+                  try {
+                    left = evaluateRational(expression)
+                    right = evaluateRational(declared)
+                  } catch (calcError) {
+                    throw new DomainError(
+                      'INVALID_MODEL_OUTPUT',
+                      '算式字段必须为有界数字四则运算：' +
+                        (calcError instanceof Error ? calcError.message : String(calcError)),
+                    )
+                  }
                   domainAssert(
-                    evaluateRational(expression) === evaluateRational(declared),
+                    left === right,
                     'CONTENT_REJECTED',
                     '数值复算与候选结果不一致：' + expression,
                   )

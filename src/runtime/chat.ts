@@ -1,6 +1,7 @@
 // 模型会话运行时（单进程）：OpenAI 兼容传输 + 工具循环 + 会话事件日志 + 可靠性护栏。
 // 一个 chat 会话对应一个知识点/一次生成任务；ask() 是一次完整回合（含工具循环与传输重试）。
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { MODEL_RECOVERY_LIMITS, ModelRecoveryError, recoveryDelay, transientModelFailure } from '../core/model-recovery.ts'
 import { ModelRateLimitError, ModelRequestQueueError, ModelRateLimiter } from '../core/model-rate-limit.ts'
 import { addUsage, normalizeUsage, type ReportedUsage, type UsageSample } from '../core/cost.ts'
@@ -136,7 +137,7 @@ function requestDeadline(options: CreateChatOptions, env: NodeJS.ProcessEnv): nu
 export class ChatRuntime {
   private readonly options: ChatRuntimeOptions
   private readonly startupModel: ModelSettings
-  private cachedChannel?: { key: string; transport: LlmTransport; limiter: ModelRateLimiter }
+  private readonly channels = new Map<string, { transport: LlmTransport; limiter: ModelRateLimiter }>()
   readonly env: NodeJS.ProcessEnv
   private issuedRequests = 0
 
@@ -226,10 +227,11 @@ export class ChatRuntime {
     return result.value
   }
 
-  // transport 与限速器按 (baseUrl, apiKey, model, thinking, rpm) 缓存；设置变化时整体重建。
+  // transport 与限速器按 (baseUrl, apiKey, model, thinking, rpm) 缓存；支持主模型与快速判断渠道并存不抖动。
   private channel(settings: ModelSettings): { transport: LlmTransport; limiter: ModelRateLimiter } {
     const key = [settings.baseUrl, settings.apiKey, settings.model, settings.thinking, settings.requestsPerMinute].join('\n')
-    if (this.cachedChannel?.key === key) return this.cachedChannel
+    const existing = this.channels.get(key)
+    if (existing) return existing
     const transport = this.options.transport ?? this.options.transportFactory?.(settings) ?? openaiTransport({
       baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, thinking: settings.thinking,
     })
@@ -237,8 +239,10 @@ export class ChatRuntime {
       file: this.env.TUTOR_MODEL_RATE_LIMIT_FILE ?? `${this.options.sessionsRoot}/../model-rate-limits.sqlite`,
       baseUrl: settings.baseUrl, apiKey: settings.apiKey, requestsPerMinute: settings.requestsPerMinute,
     })
-    this.cachedChannel = { key, transport, limiter }
-    return this.cachedChannel
+    const built = { transport, limiter }
+    if (this.channels.size >= 16) this.channels.delete(this.channels.keys().next().value!)
+    this.channels.set(key, built)
+    return built
   }
 
   transportNow(settings: ModelSettings = this.modelNow()): LlmTransport {
@@ -541,8 +545,9 @@ class Chat implements AgentChat {
           }
           const assistant: ApiMessage = { role: 'assistant', content: result.text || null,
             ...(result.reasoningContent ? { reasoning_content: result.reasoningContent } : {}),
-            tool_calls: calls.map(call => ({ id: call.id || `call-${calls.indexOf(call)}`, type: 'function' as const,
+            tool_calls: calls.map((call, index) => ({ id: call.id || `call-${step}-${index}`, type: 'function' as const,
               function: { name: call.function.name, arguments: call.function.arguments } })) }
+          const checkpoint = this.log.messages.length
           this.log.messages.push(assistant)
           if (result.usage) {
             if (result.text) this.log.appendEvent('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: result.text }] }, usage: result.usage })
@@ -551,21 +556,27 @@ class Chat implements AgentChat {
             this.log.appendEvent('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: result.text }] } })
           }
           let yielded = false
-          for (const [index, call] of calls.entries()) {
-            const toolCallId = assistant.tool_calls![index].id
-            let output: RuntimeToolResult
-            if (yielded) output = { text: '本回合已交回学员，本次后续调用没有执行', isError: true }
-            else {
-              if (this.chatOptions.toolset && this.businessSteps >= (this.chatOptions.maxToolSteps ?? 4)) {
-                output = { text: '本回合的业务工具预算已用完，本次调用没有执行', isError: true }
-                yielded = true
-              } else {
-                this.businessSteps += 1
-                output = await this.executeTool(call, signal, turnKey + ':' + toolCallId)
-                yielded = output.yield === true
+          try {
+            for (const [index, call] of calls.entries()) {
+              const toolCallId = assistant.tool_calls![index].id
+              let output: RuntimeToolResult
+              if (yielded) output = { text: '本回合已交回学员，本次后续调用没有执行', isError: true }
+              else {
+                if (this.chatOptions.toolset && this.businessSteps >= (this.chatOptions.maxToolSteps ?? 4)) {
+                  output = { text: '本回合的业务工具预算已用完，本次调用没有执行', isError: true }
+                  yielded = true
+                } else {
+                  this.businessSteps += 1
+                  output = await this.executeTool(call, signal, turnKey + ':' + toolCallId)
+                  yielded = output.yield === true
+                }
               }
+              this.log.messages.push({ role: 'tool', tool_call_id: toolCallId, content: output.text })
             }
-            this.log.messages.push({ role: 'tool', tool_call_id: toolCallId, content: output.text })
+          } catch (toolError) {
+            // 工具循环中途异常或中止时回滚未落盘的 tool_calls 片段，避免内存历史出现悬空 tool_calls 导致后续 400。
+            this.log.messages.length = checkpoint
+            throw toolError
           }
           this.log.persistMessages()
           if (yielded) {
@@ -664,14 +675,14 @@ class Chat implements AgentChat {
             && !this.requestStarted && !external?.aborted && attempt === 0
           if (!neverStarted) throw error
           this.options.err?.(`tutor: 模型在 ${Math.round((error as TurnTimeoutError).timeoutMs / 1000)}s 内没有开始响应（未收到任何流式数据），按渠道延迟重试一次…\n`)
-          await new Promise((resolve) => setTimeout(resolve, 1500))
+          await delay(1500, undefined, { signal: external })
           continue
         }
         if ((error instanceof Error && error.name === 'AbortError') || error instanceof ContextWindowError || permanentModelError(error)
           || (error instanceof OutputLimitError && this.chatOptions.retryOnLength === false)) throw error
         if (attempt === 0) {
           this.options.err?.(`tutor: 模型回合异常（${error instanceof Error ? error.message : String(error)}），重试一次…\n`)
-          await new Promise((resolve) => setTimeout(resolve, 1500))
+          await delay(1500, undefined, { signal: external })
         }
       } finally {
         if (external) external.removeEventListener('abort', relay)

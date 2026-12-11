@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { TutorSystem, INTENTS } from '../src/application/tutor-system.ts'
 import { readModelEnvironment } from '../src/core/model-config.ts'
 import { createCliIO } from '../src/runtime/io.ts'
+import { clarificationText } from '../src/domain/clarification.ts'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2),
@@ -33,7 +34,8 @@ if (mode === 'serve') {
         cursor = Math.max(cursor, event.seq)
         if (printed.has(event.seq)) continue
         printed.add(event.seq)
-        if (event.type === 'tutor_message') out('\n导师：' + event.data.text)
+        if (event.type === 'tutor_message')
+          out('\n导师：' + clarificationText(event.data.text, event.data.questions ?? []))
         if (event.type === 'activity_presented')
           out(
             '\n' +
@@ -48,7 +50,8 @@ if (mode === 'serve') {
       }
     })
     try {
-      if (initial.pendingAnswer || initial.tutorStatus === 'paused') system.resume(courseId, randomUUID())
+      if (initial.pendingAnswer || initial.tutorStatus === 'paused' || initial.tutorStatus === 'failed')
+        system.resume(courseId, randomUUID())
       else system.start(courseId, { requestId: randomUUID(), intent, message: '' })
       while (!io.signal.aborted) {
         await system.wait(courseId)
@@ -65,7 +68,8 @@ if (mode === 'serve') {
         }
         if (state.tutorStatus === 'paused') out('本次已暂停。输入 /continue 继续。')
         const question = interaction.kind === 'answer' ? state.active?.question : null
-        if (interaction.kind === 'reply') out('\n回复导师：' + interaction.prompt)
+        if (interaction.kind === 'reply')
+          out('\n回复导师：' + clarificationText(interaction.prompt, interaction.questions ?? []))
         if (interaction.kind === 'continue') out('\n按回车' + interaction.label + '。')
         if (interaction.kind === 'proposal') {
           const proposal = state.proposals.find((item) => item.id === interaction.proposalId)
@@ -180,6 +184,7 @@ if (mode === 'serve') {
               : ' · ' + course.supported + '/' + course.total + ' 项当前目标已验证'),
         )
     } else if (mode === 'status') {
+      if (!args[1]) throw new Error('请提供课程标识：npm run agent -- status <课程标识>')
       const state = system.service.view(args[1])
       out(state.title + '\n' + state.goal.text + '\n已验证：' + state.supported + '/' + state.total)
       for (const skill of state.skills)
@@ -193,6 +198,7 @@ if (mode === 'serve') {
         out(result.recommendation?.label ?? '先创建一个学习目标')
       } else out(state.recommendation?.label ?? '使用 npm run agent -- today --plan 让导师安排今天')
     } else if (INTENTS.includes(mode)) {
+      if (!args[1]) throw new Error('请提供课程标识：npm run agent -- ' + mode + ' <课程标识>')
       await interact(args[1], mode)
     } else
       out(

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_MAX_OUTPUT_TOKENS, ModelConfigStore } from '../src/core/model-config.ts'
+import { DEFAULT_MAX_OUTPUT_TOKENS, ModelConfigStore, readModelEnvironment } from '../src/core/model-config.ts'
 
 function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tutor-model-config-'))
@@ -384,4 +384,17 @@ it('地址表示方式切换可以沿用同一服务密钥，改换请求地址�
     () => store.save({ ...main, judgment: { baseUrl: 'https://other.invalid/v1/decisions' } }),
     /新服务的 API Key/,
   )
+})
+
+it('readModelEnvironment 兼容 CRLF、尾随空白、export 前缀与成对引号', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tutor-env-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.writeFileSync(
+    path.join(dir, '.env'),
+    'export TUTOR_LLM_MODEL="deepseek-v4"  \r\nTUTOR_LLM_API_KEY=\'secret-key\'\r\nTUTOR_LLM_BASE_URL=https://a.invalid/v1  \r\n',
+  )
+  const parsed = readModelEnvironment(dir, {})
+  assert.equal(parsed.TUTOR_LLM_MODEL, 'deepseek-v4')
+  assert.equal(parsed.TUTOR_LLM_API_KEY, 'secret-key')
+  assert.equal(parsed.TUTOR_LLM_BASE_URL, 'https://a.invalid/v1')
 })

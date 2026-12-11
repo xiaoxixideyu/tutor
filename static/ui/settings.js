@@ -213,7 +213,7 @@
         input('judgmentApiKey').placeholder = judgment.apiKeySet
           ? '已配置，留空继续使用'
           : '填写快速判断 API Key'
-        input('judgmentConfidence').value = String((judgment.minimumConfidence ?? 0.95) * 100)
+        input('judgmentConfidence').value = String(Math.round((judgment.minimumConfidence ?? 0.95) * 10000) / 100)
         input('judgmentSeconds').value = String((judgment.timeoutMs ?? 5000) / 1000)
         input('judgmentRequestsPerMinute').value = String(judgment.requestsPerMinute ?? 60)
         judgmentMode()
@@ -251,7 +251,7 @@
           contextWindow: Number(input('contextWindow').value),
           maxOutputTokens: Number(input('maxOutputTokens').value),
           requestsPerMinute: Number(input('requestsPerMinute').value),
-          researchDeadlineMs: Number(input('researchMinutes').value) * 60000,
+          researchDeadlineMs: Math.round(Number(input('researchMinutes').value) * 60000),
           searchMcpUrl: input('searchMcpUrl').value.trim(),
           searchToken: input('searchToken').value.trim(),
         }
@@ -263,7 +263,7 @@
           body: body ? JSON.stringify(body) : undefined,
           signal: AbortSignal.timeout(
             url.endsWith('judgment-test')
-              ? Number(input('judgmentSeconds').value) * 1000 + 5000
+              ? Math.max(5000, Math.min(120000, Math.round((Number(input('judgmentSeconds').value) || 5) * 1000) + 5000))
               : url.endsWith('model-test')
                 ? 120000
                 : 10000,

@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TutorSystem } from '../src/application/tutor-system.ts'
+import { addEvent } from '../src/application/course-service.ts'
 import { createTutorServer } from '../src/server/http.ts'
 import {
   activity,
@@ -16,6 +17,7 @@ import {
 } from './fixtures/tutor.ts'
 import { browser, hasChrome } from './fixtures/browser.ts'
 import { judgmentFetch, noulReply } from './fixtures/judgment.ts'
+import { CLARIFICATION_QUESTIONS } from './fixtures/clarification.ts'
 import {
   ESCAPED_LESSON,
   FEEDBACK_SECTIONS,
@@ -117,6 +119,166 @@ it('导师中途澄清时只有回复入口，回复后才回到同一道题', {
   assert.equal(await page.evaluate('!!document.querySelector("#feedback-input")'), false)
   assert.equal(app.system.service.view('alpha').active!.question!.id, 'q1')
 })
+
+it('澄清表单支持选择、自定义、混合文字，刷新暂停保留草稿，提交完整语义并恢复原任务', { skip: !hasChrome }, async (t) => {
+  const { app, base } = await interactionApp(t, [
+    toolReply('ask_learner', { question: '选好后统一提交。', reason: '澄清学习偏好', questions: CLARIFICATION_QUESTIONS }),
+    toolReply('continue_activity', { reason: '根据完整回复继续原任务' }),
+  ])
+  app.system.start('alpha', { requestId: 'clarify-form' })
+  await app.system.wait('alpha')
+  const page = await browser(t, base + '/app.html#/course/alpha')
+  await page.wait('document.querySelectorAll(".reply-field").length === 4')
+  assert.equal(await page.evaluate('!!document.querySelector("#feedback-input")'), false)
+  assert.equal(await page.evaluate('document.querySelectorAll(".reply-custom:not([hidden])").length'), 1)
+  assert.equal(await page.evaluate('document.querySelectorAll(".reply-choices input[value=other]").length'), 3)
+  const calls = app.system.usageLedger.read().length
+  await page.evaluate('document.querySelector(".reply-card").requestSubmit()')
+  await page.wait('document.querySelector(".question-error").textContent.includes("你的角色或背景")')
+  await page.evaluate('document.querySelector("input[name=clarification-0][value=other]").click()')
+  assert.equal(await page.evaluate('document.querySelector("#clarification-0-text").closest(".reply-custom").hidden'), false)
+  await page.evaluate('document.querySelector(".reply-card").requestSubmit()')
+  await page.wait('document.querySelector(".question-error").textContent.includes("请填写")')
+  await page.evaluate(`
+    const fill = (id, text) => { const node = document.getElementById(id); node.value = text; node.dispatchEvent(new Event('input')); };
+    fill('clarification-0-text', '数据平台工程师');
+    document.querySelector('input[name=clarification-1][value="0"]').click();
+    document.querySelector('input[name=clarification-1][value="1"]').click();
+    document.querySelector('input[name=clarification-1][value=other]').click();
+    fill('clarification-1-text', '流处理');
+    document.querySelector('input[name=clarification-2][value="0"]').click();
+    document.querySelector('input[name=clarification-2][value="2"]').click();
+    fill('clarification-3-text', '实现订单事件消费');
+  `)
+  assert.equal(await page.evaluate('document.querySelectorAll("input[name=clarification-2]:checked").length'), 1)
+  assert.equal(await page.evaluate('document.querySelectorAll("input[name=clarification-1]:checked").length'), 3)
+  const assertDraft = async () => {
+    assert.equal(await page.evaluate('document.querySelector("#clarification-0-text").value'), '数据平台工程师')
+    assert.equal(await page.evaluate('document.querySelector("input[name=clarification-0][value=other]").checked'), true)
+    assert.equal(await page.evaluate('document.querySelector("#clarification-1-text").value'), '流处理')
+    assert.equal(await page.evaluate('document.querySelectorAll("input[name=clarification-1]:checked").length'), 3)
+    assert.equal(await page.evaluate('document.querySelector("input[name=clarification-2]:checked").value'), '2')
+    assert.equal(await page.evaluate('document.querySelector("#clarification-3-text").value'), '实现订单事件消费')
+  }
+  await page.evaluate('document.querySelector(".learning-tools").open = true; document.querySelector("[data-open-feedback]").click()')
+  await page.wait('!!document.querySelector(".cancel-feedback")')
+  await page.evaluate('document.querySelector(".cancel-feedback").click()')
+  await page.wait('!!document.querySelector(".reply-fields")')
+  await assertDraft()
+  const loadedAt = await page.evaluate<number>('performance.timeOrigin')
+  await page.command('Page.reload', {})
+  await page.wait('performance.timeOrigin !== ' + loadedAt + ' && !!document.querySelector(".reply-fields")')
+  await assertDraft()
+  await page.command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+  await page.wait('innerWidth === 390 && document.querySelector("#rail").getBoundingClientRect().right <= 1')
+  assert.equal(await page.evaluate('document.body.scrollWidth <= innerWidth'), true)
+  fs.mkdirSync(path.join(ROOT, 'data/evals/ui'), { recursive: true })
+  await page.screenshot(path.join(ROOT, 'data/evals/ui/clarification-choices-mobile.png'))
+  await page.command('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
+  await page.wait('innerWidth === 1280')
+  await page.screenshot(path.join(ROOT, 'data/evals/ui/clarification-choices-desktop.png'))
+  app.system.pause('alpha', 'pause-form')
+  await page.wait('!!document.querySelector(".completed-card")')
+  await page.evaluate('document.querySelector(".completed-card button").click()')
+  await page.wait('!!document.querySelector(".reply-fields")')
+  await assertDraft()
+  assert.equal(app.system.usageLedger.read().length, calls)
+  await page.evaluate('document.querySelector(".reply-card").requestSubmit()')
+  await page.wait('!!document.querySelector("#answer-form") && !document.querySelector(".submit-answer").disabled')
+  const state = app.system.repository.read('alpha'),
+    reply = state.evidence.findLast((item) => item.kind === 'feedback')!,
+    message = app.system.repository.asset<{ text: string }>('alpha', reply.asset).text
+  assert.equal(message, [
+    '你的角色或背景？\n数据平台工程师',
+    '想重点学习哪些方向？\n概念与架构；开发应用；流处理',
+    '希望使用哪种语言？\nGo',
+    '想解决的具体问题？\n实现订单事件消费',
+  ].join('\n\n'))
+  assert.equal(state.evidence.filter((item) => item.kind === 'answer').length, 0)
+  assert.equal(await page.evaluate('[...document.querySelectorAll(".message.user")].filter(node=>node.textContent.includes("数据平台工程师")).length'), 1)
+  assert.equal(await page.evaluate('Object.keys(sessionStorage).some(key=>key.startsWith("tutor:reply-fields:"))'), false)
+})
+
+it('只有选项的澄清可以直接选择提交，无须填写隐藏的自定义输入', { skip: !hasChrome }, async (t) => {
+  const { app, base } = await interactionApp(t, [
+    toolReply('ask_learner', { question: '你希望先从哪里开始？', reason: '选择学习起点', questions: [CLARIFICATION_QUESTIONS[0]] }),
+    toolReply('continue_activity', { reason: '继续原任务' }),
+  ])
+  app.system.start('alpha', { requestId: 'choose' })
+  await app.system.wait('alpha')
+  const page = await browser(t, base + '/app.html#/course/alpha')
+  await page.wait('!!document.querySelector(".reply-choices")')
+  await page.evaluate(`
+    document.querySelector('input[value=other]').click();
+    document.querySelector('textarea').value = '未提交的其他背景';
+    document.querySelector('textarea').dispatchEvent(new Event('input'));
+    document.querySelector('input[value="0"]').click();
+  `)
+  assert.equal(await page.evaluate('document.querySelector(".reply-custom").hidden'), true)
+  await page.evaluate(`
+    window.__fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (String(url).endsWith('/turn')) return new Response(JSON.stringify({ok: false, error: {message: '测试提交失败'}}), {status: 503});
+      return window.__fetch(url, options);
+    };
+    document.querySelector('.reply-card').requestSubmit();
+  `)
+  await page.wait('document.querySelector(".question-error")?.textContent === "测试提交失败" && !document.querySelector(".send-message").disabled')
+  assert.equal(await page.evaluate('document.querySelector("input[name=clarification-0]:checked").value'), '0')
+  await page.evaluate('window.fetch = window.__fetch')
+  await page.evaluate('document.querySelector(".reply-card").requestSubmit()')
+  await page.wait('!!document.querySelector("#answer-form") && !document.querySelector(".submit-answer").disabled')
+  assert.equal(app.system.repository.read('alpha').evidence.findLast((item) => item.kind === 'feedback')!.summary, '你的角色或背景？\n后端开发')
+})
+
+for (const historyVisible of [true, false])
+  it(`含引号和代码的澄清问题在${historyVisible ? '历史可见' : '历史超出重放窗口'}时只显示一次，刷新保留回复草稿`, { skip: !hasChrome }, async (t) => {
+    const prompt = [
+      '在开始 Kafka 学习前，请补充你的情况：',
+      '',
+      '1. **你的背景**：开发、运维，还是完全新手？',
+      '2. **学习目标**：',
+      '   - 开发方（用 client 写生产/消费代码）',
+      '   - 运维方（部署集群、调优、排错）',
+      '3. 你更希望"先打牢基础原理再动手"，还是"边做边学"？',
+      '',
+      '也可以用 `client.send("topic", \'value\')` 举例，说明开发 & 运维的侧重。',
+      '',
+      '```text',
+      '<client> "topic" \'value\' & <broker>',
+      '```',
+    ].join('\n')
+    const { app, base } = await interactionApp(t, [])
+    app.system.service.message('alpha', prompt, 'clarify', 'clarify', app.system.repository.read('alpha').revision, '澄清背景')
+    if (!historyVisible)
+      app.system.repository.transact('alpha', { requestId: 'history-window', input: {} }, (state) => {
+        for (let index = 0; index < 150; index++) addEvent(state, 'tutor_ready', {})
+      })
+    const before = app.system.repository.read('alpha'),
+      calls = app.system.usageLedger.read().length
+    const page = await browser(t, base + '/app.html#/course/alpha')
+    await page.wait('!!document.querySelector("#feedback-input")')
+    const assertPrompt = async () => {
+      assert.equal(
+        await page.evaluate('[...document.querySelectorAll(".study-panel .prose")].filter(node=>node.textContent.includes(\'你更希望"先打牢基础原理再动手"\')).length'),
+        1,
+      )
+      assert.equal(await page.evaluate('!!document.querySelector(".reply-card .question-prompt")'), !historyVisible)
+      assert.equal(await page.evaluate('!!document.querySelector(".reply-context-note")'), historyVisible)
+      assert.deepEqual(
+        await page.evaluate('[...document.querySelectorAll(".study-panel pre code")].map(node=>node.textContent)'),
+        ['<client> "topic" \'value\' & <broker>'],
+      )
+    }
+    await assertPrompt()
+    await page.evaluate('document.querySelector("#feedback-input").value="后端开发，想边做边学";document.querySelector("#feedback-input").dispatchEvent(new Event("input"))')
+    const loadedAt = await page.evaluate<number>('performance.timeOrigin')
+    await page.command('Page.reload', {})
+    await page.wait('performance.timeOrigin !== ' + loadedAt + ' && document.querySelector("#feedback-input")?.value === "后端开发，想边做边学"')
+    await assertPrompt()
+    assert.deepEqual(app.system.repository.read('alpha'), before)
+    assert.equal(app.system.usageLedger.read().length, calls)
+  })
 
 it('只读讲解只有继续操作，本次结束只显示完成操作', { skip: !hasChrome }, async (t) => {
   const explanation = activity('', '', { kind: 'explanation', questions: [] })
@@ -423,6 +585,62 @@ it('网页能创建目标、接受 agent 活动、选择答案并显示真实反
   await page.wait('!!document.querySelector(".message.grade")')
   assert.match(await page.evaluate<string>('document.body.innerText'), /100%/)
   assert.equal(app.system.service.view(courseId).supported, 0)
+})
+
+it('连续评分明确标出各自题目和作答，实时更新与刷新不会混淆正确和待完善的结果', { skip: !hasChrome }, async (t) => {
+  const content = activity('2+3=?', 'A', { title: '两道不同的练习' })
+  content.questions[0].type = 'choice'
+  content.questions[0].choices = ['5', '6', '7', '8']
+  content.questions.push({ ...activity('解释如何计算 5+6。').questions[0], id: 'q2', type: 'open' })
+  const { app, base } = await interactionApp(t, [], content)
+  submit(app.system.service, 'alpha', 'A', 'first')
+  const page = await browser(t, base + '/app.html#/course/alpha')
+  await page.command('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await page.wait('document.querySelectorAll(".message.grade").length === 1')
+  const view = app.system.service.view('alpha'),
+    studentAnswer = '合并两个数量。\n<script>alert("作答原文")</script> **保留字面内容**'
+  app.system.service.beginAnswer('alpha', {
+    requestId: 'second', activityId: view.active!.id, questionId: 'q2',
+    contentHash: view.active!.contentHash, answer: studentAnswer,
+  })
+  app.system.service.commitAnswer('alpha', 'second', {
+    score: 0.5, correct: false, feedback: '思路正确，但还需给出计算结果。',
+    criteria: [{ id: 'addition-result', met: false, note: '缺少最终结果' }],
+  })
+  app.system.notify('alpha')
+  await page.wait('document.querySelectorAll(".message.grade").length === 2')
+  const assertContext = async () => {
+    assert.deepEqual(await page.evaluate('[...document.querySelectorAll(".grade-question-number")].map(node=>node.textContent)'), ['第 1 / 2 题 · 单选题', '第 2 / 2 题 · 开放题'])
+    assert.deepEqual(await page.evaluate('[...document.querySelectorAll(".grade-activity-title")].map(node=>node.textContent)'), [content.title, content.title])
+    assert.deepEqual(await page.evaluate('[...document.querySelectorAll(".grade-question")].map(node=>node.textContent)'), ['2+3=?', '解释如何计算 5+6。'])
+    assert.deepEqual(await page.evaluate('[...document.querySelectorAll(".grade-score strong")].map(node=>node.textContent)'), ['100%', '50%'])
+    assert.deepEqual(await page.evaluate('[...document.querySelectorAll(".grade-title")].map(node=>node.textContent)'), ['✓ 本题要求已满足', '本题作答还需完善'])
+    assert.equal(await page.evaluate('document.querySelectorAll(".grade-answer")[0].textContent.includes("A · 5")'), true)
+    assert.equal(await page.evaluate('document.querySelectorAll(".grade-answer-text")[1].textContent'), studentAnswer)
+    assert.equal(await page.evaluate('!!document.querySelector(".grade-answer script, .grade-answer strong")'), false)
+  }
+  await assertContext()
+  const before = app.system.repository.read('alpha'),
+    calls = app.system.usageLedger.read().length
+  await page.evaluate('document.querySelectorAll(".grade-answer summary")[1].click()')
+  assert.equal(await page.evaluate('document.querySelectorAll(".grade-answer")[1].open'), true)
+  fs.mkdirSync(path.join(ROOT, 'data/evals/ui'), { recursive: true })
+  async function captureFeedback(name: string) {
+    const clip = await page.evaluate(`(()=>{const first=document.querySelectorAll('.message.grade')[0].getBoundingClientRect(),last=document.querySelectorAll('.message.grade')[1].getBoundingClientRect();return{x:first.left+scrollX-8,y:first.top+scrollY-8,width:first.width+16,height:last.bottom-first.top+16,scale:1}})()`)
+    const result = await page.command('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip })
+    fs.writeFileSync(path.join(ROOT, 'data/evals/ui', name), Buffer.from(result.data, 'base64'))
+  }
+  await captureFeedback('grade-question-context-desktop.png')
+  await page.command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+  await page.wait('innerWidth === 390 && document.querySelector("#rail").getBoundingClientRect().right <= 1')
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true)
+  await captureFeedback('grade-question-context-mobile.png')
+  const loadedAt = await page.evaluate<number>('performance.timeOrigin')
+  await page.command('Page.reload', {})
+  await page.wait('performance.timeOrigin !== ' + loadedAt + ' && document.querySelectorAll(".message.grade").length === 2')
+  await assertContext()
+  assert.deepEqual(app.system.repository.read('alpha'), before)
+  assert.equal(app.system.usageLedger.read().length, calls)
 })
 
 it('长反馈分层显示，旧正文保留且展开依据和手机阅读不触发模型', { skip: !hasChrome }, async (t) => {
@@ -900,3 +1118,50 @@ it(
     )
   },
 )
+
+it('代码评分失败展示可展开用例详情，网络全断提交失败也不会永久锁死界面', { skip: !hasChrome }, async (t) => {
+  const content = activity()
+  content.questions[0].type = 'open'
+  const { app, base } = await interactionApp(t, [], content)
+  const view = app.system.service.view('alpha')
+  app.system.service.beginAnswer('alpha', {
+    requestId: 'code-fail',
+    activityId: view.active!.id,
+    questionId: 'q1',
+    contentHash: view.active!.contentHash,
+    answer: 'console.log(5)',
+  })
+  app.system.service.commitAnswer('alpha', 'code-fail', {
+    score: 0.5,
+    correct: false,
+    feedback: '未通过全部测试。',
+    feedbackSections: FEEDBACK_SECTIONS,
+    execution: {
+      passed: 1,
+      total: 2,
+      results: [
+        { passed: true, expected: '5', actual: '5' },
+        { passed: false, expected: '0', actual: '5' },
+      ],
+    },
+    criteria: [{ id: 'addition-result', met: false, note: '第二组输入失败' }],
+  })
+  app.system.service.presentActivity('alpha', content, 'next-act', app.system.repository.read('alpha').revision, 'next')
+  const page = await browser(t, base + '/app.html#/course/alpha')
+  await page.wait('!!document.querySelector(".grade-execution-details") && !!document.querySelector(".answer-box")')
+  await page.evaluate('document.querySelector(".grade-execution-details summary").click()')
+  assert.equal(await page.evaluate('document.querySelector(".grade-execution-details").open'), true)
+  assert.match(await page.evaluate<string>('document.querySelector(".grade-execution-list").textContent'), /用例 2.*预期：0.*实际：5/)
+
+  // 模拟完全断网（/answer 与刷新请求均抛网络错误），提交失败后控件必须恢复可用
+  await page.evaluate(`
+    window.__origFetch = window.fetch;
+    window.fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+    document.querySelector('.answer-box').value = '断网测试答案';
+    document.querySelector('.answer-box').dispatchEvent(new Event('input'));
+    document.querySelector('#answer-form').requestSubmit();
+  `)
+  await page.wait('!document.querySelector(".submit-answer")?.disabled && document.querySelector("#tutor-status .phase")?.textContent === "轮到你了"')
+  assert.equal(await page.evaluate('document.querySelector(".answer-box").value'), '断网测试答案')
+  await page.evaluate('window.fetch = window.__origFetch')
+})

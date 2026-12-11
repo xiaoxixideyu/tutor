@@ -20,7 +20,12 @@ export function gradeObjective(question: Question, answer: string): Grade {
       .replace(/[.、．)\s]+$/, '')
     const expected = question.answer.toUpperCase()
     const index = 'ABCD'.indexOf(expected)
-    correct = letter === expected || matchesRuleAnswer(answer, [question.choices![index]])
+    const choiceText = question.choices?.[index] ?? ''
+    const prefixed = answer.trim().match(/^([A-D])\s*[.、．)：:·\-]\s*(.+)$/i)
+    correct =
+      letter === expected ||
+      matchesRuleAnswer(answer, [choiceText]) ||
+      (!!prefixed && prefixed[1].toUpperCase() === expected && matchesRuleAnswer(prefixed[2], [choiceText]))
   } else correct = matchesRuleAnswer(answer, [question.answer, ...(question.accept ?? [])])
   return {
     score: correct ? 1 : 0,

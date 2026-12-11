@@ -309,3 +309,52 @@ it('搜索服务热更新：下一步用新 MCP 设置，工具按设置缓存�
   assert.deepEqual(built, ['https://search-a.invalid/mcp'])
   await chat.flush()
 })
+
+it('工具循环中途异常回滚悬空 tool_calls，且多渠道缓存交替访问不反复重建', async (t) => {
+  const root = tmp(t)
+  const requests: LlmRequest[] = []
+  let calls = 0
+  const transport: LlmTransport = async (request) => {
+    requests.push(request)
+    calls++
+    if (calls === 1) {
+      return {
+        finish: 'tool_calls',
+        text: '',
+        toolCalls: [{ id: 'c1', type: 'function', function: { name: 'boom', arguments: '{}' } }],
+      }
+    }
+    return stop(undefined, '恢复正常')
+  }
+  const runtime = runtimeWith(transport, root)
+  const chat = (await runtime.createChat({
+    toolset: {
+      definitions: async () => [{ name: 'boom', parameters: { type: 'object' } }],
+      call: async () => {
+        throw new Error('tool boom')
+      },
+    },
+  }))!
+  assert.equal(await chat.ask('触发工具异常'), '恢复正常')
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].messages.some((m) => m.role === 'assistant' && m.tool_calls), false)
+
+  // 多渠道交替解析不抖动重建
+  const built: string[] = []
+  const multi = new ChatRuntime({
+    model: MODEL,
+    sessionsRoot: root,
+    workspace: root,
+    transportFactory: (s) => {
+      built.push(s.model)
+      return async () => stop(undefined, 'ok')
+    },
+    limiterFactory: () => new DisabledLimiter() as never,
+  })
+  const alt = { ...MODEL, baseUrl: 'https://judge.invalid/v1', model: 'jev-1' }
+  multi.transportNow(MODEL)
+  multi.transportNow(alt)
+  multi.transportNow(MODEL)
+  multi.transportNow(alt)
+  assert.deepEqual(built, [MODEL.model, 'jev-1'])
+})

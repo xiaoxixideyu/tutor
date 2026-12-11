@@ -313,7 +313,7 @@ export function parseActivity(value: unknown, state: CourseState): ActivityConte
     body: text(raw.body, '教学正文', 20000, true),
     skillIds: [...new Set(skillIds)],
     questions,
-    sourceIds,
+    sourceIds: [...new Set(sourceIds)],
     rationale: text(raw.rationale, '教学依据', 1200),
   }
 }

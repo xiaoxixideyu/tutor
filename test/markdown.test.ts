@@ -70,6 +70,7 @@ it('加粗可以跨行内代码，代码中的标记仍按字面显示', () => {
   assert.match(html, /<code>\*\*literal bold\*\*<\/code>/)
   assert.equal(html.replace(/<code>[\s\S]*?<\/code>/g, '').includes('**'), false)
   assert.equal(md.inlineText('**`MULTI/EXEC` 能隔离执行一组命令**'), '<strong><code>MULTI/EXEC</code> 能隔离执行一组命令</strong>')
+  assert.equal(md.inlineText('**时间复杂度 O(n * m) 的原因**'), '<strong>时间复杂度 O(n * m) 的原因</strong>')
 })
 
 it('没有文档换行迹象的转义说明不被解码，HTML 始终作为文本', () => {

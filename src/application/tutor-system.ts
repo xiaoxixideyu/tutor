@@ -7,7 +7,7 @@ import { acquireCourseRunLock, CourseBusyError, type CourseLock } from '../core/
 import { loadCostConfig, normalizeUsage, ratesForModel, estimateCost } from '../core/cost.ts'
 import { CourseRepository } from './repository.ts'
 import { UsageLedger } from './usage-ledger.ts'
-import { addEvent, CourseService } from './course-service.ts'
+import { addEvent, CourseService, publicQuestion } from './course-service.ts'
 import {
   domainAssert,
   DomainError,
@@ -15,6 +15,8 @@ import {
   type ModelUsageEntry,
   type TeachingEvent,
   type CourseState,
+  type TutorMessage,
+  type ActivityContent,
 } from '../domain/model.ts'
 import { digest, integer, object, text } from '../domain/validation.ts'
 import {
@@ -169,6 +171,28 @@ export class TutorSystem {
     } finally {
       if (this.jobs.get(courseId)?.runLock !== lock) lock.release()
     }
+  }
+
+  private redactMessage(error: unknown, env?: NodeJS.ProcessEnv): string {
+    let message = error instanceof Error ? error.message : String(error)
+    const secrets = [
+      env?.TUTOR_LLM_API_KEY,
+      env?.TUTOR_MCP_SEARCH_TOKEN,
+      env?.TUTOR_JUDGMENT_API_KEY,
+    ]
+    try {
+      const current = this.models.environment()
+      secrets.push(
+        current.TUTOR_LLM_API_KEY,
+        current.TUTOR_MCP_SEARCH_TOKEN,
+        current.TUTOR_JUDGMENT_API_KEY,
+      )
+    } catch {
+      /* 未配置或环境损坏时仅使用已知密钥 */
+    }
+    for (const secret of secrets)
+      if (secret && secret.length > 4) message = message.replaceAll(secret, '[已隐藏]')
+    return message.slice(0, 2000)
   }
 
   private available(): NodeJS.ProcessEnv {
@@ -441,7 +465,19 @@ export class TutorSystem {
               }
             })()
           : this.available()
-      this.service.beginAnswer(courseId, { ...input, answer })
+      const begun = this.service.beginAnswer(courseId, { ...input, answer })
+      if (begun.duplicate && state.pendingAnswer?.requestId === input.requestId)
+        this.repository.transact(
+          courseId,
+          { requestId: 'retry-answer:' + randomUUID(), input: { requestId: input.requestId } },
+          (next) => {
+            const currentActivity = this.service.activity(next, input.activityId)
+            if (currentActivity?.record.status === 'paused') currentActivity.record.status = 'active'
+            next.tutorStatus = 'working'
+            delete next.tutorError
+            return { resumed: true }
+          },
+        )
       const launched = this.launchAnswer(courseId, input.requestId, env, runLock)
       this.notify(courseId)
       return {
@@ -454,9 +490,22 @@ export class TutorSystem {
     domainAssert(!this.jobs.has(courseId), 'COURSE_BUSY', '当前任务尚未结束', 409)
     const restored = this.withCourseRun(courseId, (runLock) => {
       const state = this.repository.read(courseId)
-      const env = this.available()
       if (state.pendingAnswer) {
         const pending = state.pendingAnswer
+        const pendingActivity = this.service.activity(state, pending.activityId)
+        const pendingQuestion = pendingActivity?.content.questions.find(
+          (item) => item.id === pending.questionId,
+        )
+        const env =
+          pendingQuestion?.type === 'choice' || pendingQuestion?.type === 'numeric'
+            ? (() => {
+                try {
+                  return this.models.environment()
+                } catch {
+                  return { ...(this.options.env ?? process.env) }
+                }
+              })()
+            : this.available()
         this.repository.transact(
           courseId,
           { requestId: 'resume-answer:' + requestId, input: { requestId } },
@@ -496,6 +545,7 @@ export class TutorSystem {
         this.notify(courseId)
         return { job: null, completed: true, resumed: true }
       }
+      const env = this.available()
       if (pausedActivity?.record.status === 'paused' && (!unfinished || unfinished[1].yielded)) {
         this.service.beginTurn(courseId, {
           requestId,
@@ -574,7 +624,7 @@ export class TutorSystem {
       'answer',
       env,
       runLock,
-      async (runtime, model, signal, register) => {
+      async (runtime, model, signal, register, trackTurn) => {
         const state = this.repository.read(courseId)
         if (state.pendingAnswer?.requestId === requestId) {
           const grade = await new TeachingCapabilities(this.service, model).gradeAnswer(state, signal)
@@ -599,33 +649,22 @@ export class TutorSystem {
         const intent = activity ? (latest.turns[activity.decisionId]?.intent ?? 'learn') : 'learn'
         // 评分是事实，下一步教学由 agent 再判断；不伪造学员反馈。
         try {
-          try {
-            this.available()
-          } catch {
-            return { paused: false }
-          }
-          this.service.beginTurn(courseId, {
-            requestId: followupId,
-            intent,
-            message: '',
-            trigger: 'answer_result',
-          })
-          const result = await new TutorAgent({ service: this.service, runtime, model, role: register }).run(
-            courseId,
-            followupId,
-            signal,
-          )
-          this.service.finishTurn(courseId, followupId, result)
-          return result
-        } catch (error) {
-          if (signal.aborted) throw error
-          const remaining = this.repository.read(courseId)
-          if (remaining.turns[followupId])
-            this.service.finishTurn(courseId, followupId, {
-              error: error instanceof Error ? error.message : String(error),
-            })
-          throw error
+          this.available()
+        } catch {
+          return { paused: false }
         }
+        this.service.beginTurn(courseId, {
+          requestId: followupId,
+          intent,
+          message: '',
+          trigger: 'answer_result',
+        })
+        trackTurn(followupId)
+        return new TutorAgent({ service: this.service, runtime, model, role: register }).run(
+          courseId,
+          followupId,
+          signal,
+        )
       },
     )
   }
@@ -641,6 +680,7 @@ export class TutorSystem {
       model: ModelService,
       signal: AbortSignal,
       register: (sessionId: string, role: string) => void,
+      trackTurn: (turnId: string) => void,
     ) => Promise<{ paused: boolean }>,
   ): TutorJob {
     const job: TutorJob = {
@@ -721,18 +761,28 @@ export class TutorSystem {
       )
       job.promise = (async () => {
         let error: string | undefined,
-          paused = false
+          paused = false,
+          activeTurnId = requestId
         try {
-          const result = await work(runtime, model, job.controller.signal, register)
+          const result = await work(runtime, model, job.controller.signal, register, (turnId) => {
+            activeTurnId = turnId
+          })
           paused = result.paused
         } catch (failure) {
-          paused = job.controller.signal.aborted
-          if (!paused) error = model.error(failure)
+          const deadlineExceeded =
+            job.controller.signal.aborted && job.controller.signal.reason instanceof ModelBudgetError
+          if (deadlineExceeded) {
+            paused = false
+            error = model.error(job.controller.signal.reason)
+          } else {
+            paused = job.controller.signal.aborted
+            if (!paused) error = model.error(failure)
+          }
         } finally {
           clearTimeout(timer)
           try {
             if (this.repository.exists(courseId))
-              this.service.finishTurn(courseId, requestId, { error, paused, usage })
+              this.service.finishTurn(courseId, activeTurnId, { error, paused, usage })
           } finally {
             if (this.jobs.get(courseId) === job) this.jobs.delete(courseId)
             runLock.release()
@@ -748,7 +798,7 @@ export class TutorSystem {
       try {
         if (this.repository.exists(courseId))
           this.service.finishTurn(courseId, requestId, {
-            error: failure instanceof Error ? failure.message : String(failure),
+            error: this.redactMessage(failure, env),
           })
       } finally {
         if (this.jobs.get(courseId) === job) this.jobs.delete(courseId)
@@ -801,12 +851,34 @@ export class TutorSystem {
 
   events(courseId: string, after: number): TeachingEvent[] {
     const state = this.repository.read(courseId)
+    const contents = new Map<string, ActivityContent>()
     return state.events
       .filter((event) => event.seq > after)
       .map((event) => {
+        if (event.type === 'answer_graded') {
+          // 评分归属由原活动与题号确定，不能使用已经推进的当前题目。
+          const activity = state.activities.find((item) => item.id === event.data.activityId)
+          if (activity) {
+            const content = contents.get(activity.asset) ?? this.repository.asset<ActivityContent>(courseId, activity.asset)
+            contents.set(activity.asset, content)
+            const index = content.questions.findIndex((question) => question.id === event.data.questionId)
+            if (index >= 0)
+              return {
+                ...event,
+                data: {
+                  ...event.data,
+                  activityTitle: content.title,
+                  questionNumber: index + 1,
+                  totalQuestions: content.questions.length,
+                  question: publicQuestion(content.questions[index]),
+                },
+              }
+          }
+        }
         if (typeof event.data.asset === 'string') {
-          const value = this.repository.asset<{ text?: string }>(courseId, event.data.asset)
-          if (value.text !== undefined) return { ...event, data: { ...event.data, text: value.text } }
+          const value = this.repository.asset<Partial<TutorMessage>>(courseId, event.data.asset)
+          if (value.text !== undefined)
+            return { ...event, data: { ...event.data, text: value.text, ...(value.questions?.length ? { questions: value.questions } : {}) } }
           if (event.type === 'activity_presented') {
             const content = value as unknown as import('../domain/model.ts').ActivityContent
             return {
@@ -926,18 +998,26 @@ export class TutorSystem {
     const saved = { day: this.today(), fingerprint, availableMinutes, recommendation }
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
     const temporary = file + '.' + randomUUID() + '.tmp'
-    fs.writeFileSync(temporary, JSON.stringify(saved), { mode: 0o600 })
-    fs.renameSync(temporary, file)
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(saved), { flag: 'wx', mode: 0o600 })
+      fs.renameSync(temporary, file)
+    } finally {
+      try {
+        fs.unlinkSync(temporary)
+      } catch {
+        /* 已原子替换或未创建 */
+      }
+    }
     return saved
   }
 
   readToday() {
+    const courses = this.service.list()
     let recommendation: unknown = null
     try {
       const saved = JSON.parse(fs.readFileSync(path.join(this.dataRoot, 'today.json'), 'utf8'))
       const fingerprint = digest(
-        this.service
-          .list()
+        courses
           .filter((course) => !('error' in course))
           .map((course) => ({ id: course.id, updatedAt: course.updatedAt })),
       )
@@ -946,7 +1026,6 @@ export class TutorSystem {
     } catch {
       /* 查看不触发模型 */
     }
-    const courses = this.service.list()
     return {
       today: this.today(),
       courses,

@@ -586,6 +586,76 @@ button.secondary:hover {
   font-size: 12px;
   color: var(--muted);
 }
+.reply-fields {
+  display: grid;
+  gap: 24px;
+}
+.reply-field {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.reply-field legend {
+  padding: 0;
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.reply-field-hint {
+  margin: -6px 0 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.reply-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+}
+.reply-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fcfdf9;
+  cursor: pointer;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.reply-choice:has(input:checked) {
+  border-color: var(--green);
+  background: var(--soft);
+}
+.reply-choice:has(input:focus-visible) {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+.reply-choice:has(input:disabled) {
+  cursor: default;
+  opacity: 0.55;
+}
+.reply-choice input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: var(--green);
+}
+.reply-custom {
+  margin-top: 10px;
+}
+.reply-custom label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.reply-custom .answer-box {
+  min-height: 88px;
+}
 .cancel-feedback {
   color: var(--muted);
   font-size: 12px;
@@ -783,6 +853,49 @@ button.secondary:hover {
   margin-top: 17px;
   font-size: 11px;
   color: var(--muted);
+}
+.grade-context {
+  margin-bottom: 20px;
+}
+.grade-question-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+.grade-question-number {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--green);
+}
+.grade-activity-title {
+  font-size: 11px;
+  color: var(--muted);
+}
+.grade-question {
+  font-size: 14px;
+}
+.grade-answer {
+  margin-top: 12px;
+  font-size: 12px;
+  color: #61776a;
+}
+.grade-answer summary {
+  cursor: pointer;
+}
+.grade-answer-text {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff90;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .grade-head {
   display: flex;
@@ -1025,6 +1138,49 @@ button.secondary:hover {
   margin-top: 18px;
   font-size: 11px;
   color: var(--muted);
+}
+.grade-execution-details {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: #fbfcf8;
+}
+.grade-execution-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+}
+.grade-execution-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.grade-execution-list > li {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+  font-size: 12px;
+}
+.grade-execution-list > li:first-child {
+  border-top: 0;
+}
+.grade-execution-error {
+  margin: 4px 0 0;
+  color: var(--red);
+  overflow-wrap: anywhere;
+}
+.grade-execution-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+  color: var(--muted);
+}
+.grade-execution-diff code {
+  background: var(--soft);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--ink);
 }
 .question-card {
   background: white;

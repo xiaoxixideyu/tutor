@@ -13,6 +13,7 @@ interface StreamClient {
   courseId: string
   cursor: number
   revision: number
+  cleanup: () => void
 }
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -87,8 +88,7 @@ export function createTutorServer(options: TutorServerOptions) {
         try {
           publish(client, operation)
         } catch {
-          client.res.end()
-          clients.delete(client)
+          client.cleanup()
         }
       }
   })
@@ -123,15 +123,23 @@ export function createTutorServer(options: TutorServerOptions) {
             searchToken: undefined,
             judgment: undefined,
           })
+          const controller = new AbortController()
+          res.once('close', () => {
+            if (!res.writableEnded) controller.abort(new Error('请求已取消'))
+          })
           const started = Date.now()
           const result = await openaiTransport(config)(
             { messages: [{ role: 'user', content: '只回复 OK。' }], maxTokens: 1024 },
-            AbortSignal.timeout(90000),
+            AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]),
             () => {},
           )
-          if (result.finish === 'error')
-            json(res, 200, { ok: false, error: result.error.message, elapsedMs: Date.now() - started })
-          else
+          if (result.finish === 'error') {
+            const safeError =
+              config.apiKey.length > 4
+                ? result.error.message.replaceAll(config.apiKey, '[已隐藏]')
+                : result.error.message
+            json(res, 200, { ok: false, error: safeError, elapsedMs: Date.now() - started })
+          } else
             json(res, 200, {
               ok: true,
               model: config.model,
@@ -210,30 +218,42 @@ export function createTutorServer(options: TutorServerOptions) {
               connection: 'keep-alive',
               'x-accel-buffering': 'no',
             })
-            const client = { res, courseId, cursor: after, revision: state.revision }
+            let polling: ReturnType<typeof setInterval> | undefined
+            let heartbeat: ReturnType<typeof setInterval> | undefined
+            const client: StreamClient = {
+              res,
+              courseId,
+              cursor: after,
+              revision: state.revision,
+              cleanup: () => {
+                if (polling !== undefined) clearInterval(polling)
+                if (heartbeat !== undefined) clearInterval(heartbeat)
+                clients.delete(client)
+                if (!res.writableEnded) res.end()
+              },
+            }
             if (after >= 0 && state.events[0] && after < state.events[0].seq - 1)
               send(res, { type: 'history_gap' })
             publish(client)
             clients.add(client)
-            const polling = setInterval(() => {
-              if (res.writableEnded) return
+            polling = setInterval(() => {
+              if (res.writableEnded) {
+                client.cleanup()
+                return
+              }
               try {
                 const latest = system.repository.read(courseId)
                 if (latest.revision !== client.revision || latest.nextEventSeq - 1 > client.cursor)
                   publish(client)
               } catch {
-                res.end()
-                clients.delete(client)
+                client.cleanup()
               }
             }, 1000)
-            const heartbeat = setInterval(() => {
+            heartbeat = setInterval(() => {
               if (!res.writableEnded) res.write(': alive\n\n')
+              else client.cleanup()
             }, 15000)
-            req.on('close', () => {
-              clearInterval(heartbeat)
-              clearInterval(polling)
-              clients.delete(client)
-            })
+            req.on('close', client.cleanup)
             return
           }
           if (req.method === 'DELETE' && action === '') {
@@ -274,10 +294,12 @@ export function createTutorServer(options: TutorServerOptions) {
               return
             }
             if (action === 'draft') {
+              if (typeof input.answer !== 'string' || input.answer.length > 50000)
+                throw new DomainError('INVALID_INPUT', '草稿必须是长度受限的文本')
               const draft = system.service.saveDraft(courseId, {
                 activityId: text(input.activityId, '活动标识', 100),
                 questionId: text(input.questionId, '题号', 96),
-                answer: text(input.answer, '草稿', 50000, true),
+                answer: input.answer,
                 draftVersion:
                   input.draftVersion === undefined
                     ? undefined
@@ -318,8 +340,14 @@ export function createTutorServer(options: TutorServerOptions) {
         res.writeHead(405).end()
         return
       }
-      const requested =
-        url.pathname === '/' ? 'app.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '')
+      let decodedPath: string
+      try {
+        decodedPath = decodeURIComponent(url.pathname)
+      } catch {
+        res.writeHead(400).end('Bad Request')
+        return
+      }
+      const requested = url.pathname === '/' ? 'app.html' : decodedPath.replace(/^\/+/, '')
       const file = path.resolve(staticRoot, requested)
       if (!file.startsWith(staticRoot + path.sep)) {
         res.writeHead(403).end()
@@ -357,7 +385,7 @@ export function createTutorServer(options: TutorServerOptions) {
     system,
     async close() {
       unsubscribe()
-      for (const client of clients) client.res.end()
+      for (const client of [...clients]) client.cleanup()
       await system.close()
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),

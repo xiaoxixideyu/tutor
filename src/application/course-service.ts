@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { localDate } from '../core/dates.ts'
+import { daysBetween } from '../core/scheduler.ts'
+import { parseClarificationQuestions } from '../domain/clarification.ts'
 import {
   competencyEligibility,
   competencyStatus,
@@ -8,6 +10,7 @@ import {
   updateMemory,
 } from '../domain/evidence.ts'
 import {
+  COURSE_ID_PATTERN,
   digest,
   id,
   integer,
@@ -34,6 +37,7 @@ import {
   type TeachingEventType,
   type LearnerInteraction,
   type LearnerTurn,
+  type TutorMessage,
 } from '../domain/model.ts'
 import { CourseRepository } from './repository.ts'
 
@@ -113,12 +117,15 @@ export class CourseService {
     }
     if (state.tutorStatus === 'paused')
       return { kind: 'resume', label: '继续本次学习', message: '已暂停，继续后恢复原有问题和作答。' }
-    if (turn?.kind === 'reply')
+    if (turn?.kind === 'reply') {
+      const message = includePrompt ? this.repository.asset<TutorMessage>(state.id, turn.promptAsset) : undefined
       return {
         kind: 'reply',
-        prompt: includePrompt ? this.repository.asset<{ text: string }>(state.id, turn.promptAsset).text : '',
+        prompt: message?.text ?? '',
         key: turn.turnId,
+        ...(message?.questions?.length ? { questions: message.questions } : {}),
       }
+    }
     const active = this.activity(state)
     const question = active?.content.questions[active.record.index]
     if (active?.record.status === 'active' && question)
@@ -145,6 +152,11 @@ export class CourseService {
     const title = text(raw.title ?? goal.text.slice(0, 60), '课程名称', 160)
     const courseId =
       raw.id === undefined ? 'course-' + randomUUID().slice(0, 8) : text(raw.id, '课程标识', 64)
+    domainAssert(
+      COURSE_ID_PATTERN.test(courseId),
+      'INVALID_ID',
+      '课程标识只能包含小写英文、数字和连字符',
+    )
     const background = text(raw.background ?? '', '现有基础', 4000, true)
     if (this.repository.exists(courseId)) {
       const existing = this.repository.read(courseId)
@@ -312,16 +324,15 @@ export class CourseService {
       learner: state.learner,
       time: {
         todayActiveMinutes:
-          state.evidence
-            .filter((item) => item.kind === 'answer' && item.at.slice(0, 10) === this.day())
-            .reduce(
-              (sum, item) =>
-                sum + (this.repository.asset<{ activeMs?: number }>(state.id, item.asset).activeMs ?? 0),
-              0,
-            ) / 60000,
-        deadlineDays: state.goal.deadline
-          ? Math.ceil((Date.parse(state.goal.deadline + 'T23:59:59Z') - Date.now()) / 86400000)
-          : null,
+          (state.dailyActiveMs?.[this.day()] ??
+            state.evidence
+              .filter((item) => item.kind === 'answer' && localDate(new Date(item.at)) === this.day())
+              .reduce(
+                (sum, item) =>
+                  sum + (this.repository.asset<{ activeMs?: number }>(state.id, item.asset).activeMs ?? 0),
+                0,
+              )) / 60000,
+        deadlineDays: state.goal.deadline ? daysBetween(this.day(), state.goal.deadline) : null,
       },
       skills: state.skills.map((skill) => ({
         ...skill,
@@ -519,8 +530,11 @@ export class CourseService {
     expectedRevision: number,
     reason: string,
     assistance = false,
+    questions?: unknown,
   ) {
-    const asset = this.repository.putAsset(courseId, { text: message })
+    const parsed = parseClarificationQuestions(questions)
+    domainAssert(!assistance || !parsed.length, 'INVALID_INPUT', '解题提示不能混入澄清表单')
+    const asset = this.repository.putAsset(courseId, { text: message, ...(parsed.length ? { questions: parsed } : {}) })
     return this.repository.transact(
       courseId,
       { requestId, expectedRevision, input: { asset, reason } },
@@ -664,11 +678,16 @@ export class CourseService {
       '当前题目已经变化',
       409,
     )
+    domainAssert(
+      typeof input.answer === 'string' && input.answer.length <= 50000,
+      'INVALID_INPUT',
+      '作答草稿必须是长度受限的文本',
+    )
     return this.repository.saveDraft(
       courseId,
       input.activityId,
       input.questionId,
-      text(input.answer, '作答草稿', 50000, true),
+      input.answer,
       input.draftVersion,
     )
   }
@@ -713,7 +732,7 @@ export class CourseService {
       grade,
       activeMs: pending.activeMs,
     })
-    return this.repository.transact(
+    const committed = this.repository.transact(
       courseId,
       {
         requestId: 'answer:' + requestId,
@@ -727,12 +746,15 @@ export class CourseService {
         const assessedSkillIds = state.skills
           .filter((skill) => skill.criteria.some((criterion) => question.criterionIds.includes(criterion.id)))
           .map((skill) => skill.id)
-        const exposureCount = state.activities.filter((item) => {
+        const exposureCount = state.activities.reduce((sum, item) => {
           const content = this.repository.asset<ActivityContent>(courseId, item.asset)
-          return content.questions
-            .slice(0, item.index + 1)
-            .some((item) => problemFingerprint(item) === fingerprint)
-        }).length
+          return (
+            sum +
+            content.questions
+              .slice(0, item.index + 1)
+              .filter((candidate) => problemFingerprint(candidate) === fingerprint).length
+          )
+        }, 0)
         const assisted = (record.assistance[question.id] ?? 0) > 0
         const evidenceId = 'evidence-' + randomUUID()
         const at = new Date().toISOString()
@@ -805,6 +827,8 @@ export class CourseService {
         return { evidenceId }
       },
     )
+    this.repository.clearDraft(courseId, pending.activityId, question.id)
+    return committed
   }
 
   recordHypothesis(courseId: string, value: unknown, requestId: string, expectedRevision: number) {
@@ -975,7 +999,7 @@ export class CourseService {
         if (accept) {
           state.goal = {
             ...proposal.goal,
-            requests: [...state.goal.requests, '接受目标调整：' + proposal.goal.text],
+            requests: [...state.goal.requests, '接受目标调整：' + proposal.goal.text].slice(-100),
           }
           state.skills = state.skills.map((skill) => ({ ...skill, required: false }))
           const current = this.activity(state)

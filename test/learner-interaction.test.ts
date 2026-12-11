@@ -4,6 +4,8 @@ import { CourseService } from '../src/application/course-service.ts'
 import { TutorSystem } from '../src/application/tutor-system.ts'
 import type { LearnerInteraction } from '../src/domain/model.ts'
 import { activity, SKILL, scriptedTransport, systemFixture, toolReply, setup } from './fixtures/tutor.ts'
+import { CLARIFICATION_QUESTIONS } from './fixtures/clarification.ts'
+import { clarificationText } from '../src/domain/clarification.ts'
 
 function assertSummary(service: CourseService, kind: LearnerInteraction['kind']) {
   const view = service.view('alpha')
@@ -12,6 +14,39 @@ function assertSummary(service: CourseService, kind: LearnerInteraction['kind'])
   assert.deepEqual(summary.interaction, { kind })
   assert.deepEqual(summary.progress, view.progress)
 }
+
+it('澄清表单通过 agent 核对并保存，重开和暂停恢复保留同一组问题，不产生作答成绩', async (t) => {
+  let checked = ''
+  const { system } = systemFixture(t, scriptedTransport([
+    toolReply('ask_learner', { question: '选好后统一提交。', reason: '澄清背景与偏好', questions: CLARIFICATION_QUESTIONS }),
+  ], { review: (request) => {
+    const input = request.messages.at(-1)!.content!
+    if (input.includes('Node.js')) checked = input
+    return { scope: 'pass', correctness: 'pass', issues: [], arithmetic: [] }
+  } }))
+  system.service.create({ id: 'alpha', goal: '学习 Kafka' })
+  system.start('alpha', { requestId: 'ask' })
+  await system.wait('alpha')
+  assert.match(checked, /你的角色或背景/)
+  assert.match(checked, /部署与运维/)
+  const before = system.service.view('alpha').interaction
+  assert.deepEqual(before, { kind: 'reply', prompt: '选好后统一提交。', key: 'ask', questions: CLARIFICATION_QUESTIONS })
+  assertSummary(system.service, 'reply')
+  const state = system.repository.read('alpha')
+  if (state.learnerTurn?.kind !== 'reply') throw new Error('没有交回学员')
+  assert.deepEqual(system.repository.asset('alpha', state.learnerTurn.promptAsset), { text: '选好后统一提交。', questions: CLARIFICATION_QUESTIONS })
+  const event = system.events('alpha', -1).find((event) => event.type === 'tutor_message')!
+  assert.deepEqual(event.data.questions, CLARIFICATION_QUESTIONS)
+  assert.match(clarificationText(event.data.text as string, event.data.questions as typeof CLARIFICATION_QUESTIONS), /Java/)
+  const calls = system.usageLedger.read().length
+  system.pause('alpha', 'pause')
+  system.resume('alpha', 'resume')
+  await system.wait('alpha')
+  assert.deepEqual(new CourseService(system.repository).view('alpha').interaction, before)
+  assert.equal(system.usageLedger.read().length, calls)
+  assert.equal(system.repository.read('alpha').evidence.filter((item) => item.kind === 'answer').length, 0)
+  assert.equal(system.service.view('alpha').progress.completedAnswers, 0)
+})
 
 it('导师澄清覆盖已有作答入口，回复后才重新交回原题', async (t) => {
   const { system } = systemFixture(

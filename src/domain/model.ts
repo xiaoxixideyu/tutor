@@ -208,6 +208,18 @@ export interface Receipt {
   result: unknown
 }
 
+export interface ClarificationQuestion {
+  id: string
+  prompt: string
+  choices: string[]
+  multiple: boolean
+}
+
+export interface TutorMessage {
+  text: string
+  questions?: ClarificationQuestion[]
+}
+
 export type LearnerTurn =
   | { kind: 'activity'; at: string; day: string }
   | { kind: 'reply'; at: string; day: string; promptAsset: string; turnId: string }
@@ -216,7 +228,7 @@ export type LearnerTurn =
 export type LearnerInteraction =
   | { kind: 'waiting' }
   | { kind: 'answer'; activityId: string; questionId: string }
-  | { kind: 'reply'; prompt: string; key: string }
+  | { kind: 'reply'; prompt: string; key: string; questions?: ClarificationQuestion[] }
   | { kind: 'continue'; label: string; intent: LearningIntent }
   | { kind: 'complete'; message: string; nextLabel?: string; nextDate?: string }
   | { kind: 'resume'; label: string; message: string }

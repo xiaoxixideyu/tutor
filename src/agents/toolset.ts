@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { domainAssert, DomainError, type LearningIntent } from '../domain/model.ts'
 import { date, digest, object, strings, text } from '../domain/validation.ts'
 import { goalSupported } from '../domain/evidence.ts'
+import { clarificationText, parseClarificationQuestions } from '../domain/clarification.ts'
 import { addEvent, CourseService } from '../application/course-service.ts'
 import type { ApiToolDef } from '../runtime/llm.ts'
 import type { RuntimeToolset, RuntimeToolResult } from '../runtime/agent-tools.ts'
@@ -140,10 +141,25 @@ export const TUTOR_TOOLS: ApiToolDef[] = [
     sourceIds: stringArray,
     rationale: string,
   }),
-  tool('ask_learner', '只澄清目标、基础和偏好，然后交回学员。对题目提供帮助应使用 give_hint。', {
+  tool('ask_learner', '只澄清目标、基础和偏好，然后交回学员。有明确候选项时用可选 questions 提供单选或多选，界面自动补“其他”自定义项；没有合适选项时保留文字提问。对题目提供帮助应使用 give_hint。', {
     question: string,
     reason: string,
-  }),
+    questions: {
+      type: 'array',
+      maxItems: 6,
+      items: {
+        type: 'object',
+        properties: {
+          id: string,
+          prompt: string,
+          choices: { type: 'array', items: string, maxItems: 8 },
+          multiple: { type: 'boolean' },
+        },
+        required: ['id', 'prompt'],
+        additionalProperties: false,
+      },
+    },
+  }, ['question', 'reason']),
   tool('give_hint', '为当前题提供思路或提示，记录帮助后交回学员；该题不再计为独立证据。', {
     hint: string,
     reason: string,
@@ -346,19 +362,30 @@ export class TutorToolset implements RuntimeToolset {
       return { text: JSON.stringify(result), isError: false, ...(this.yielded ? { yield: true } : {}) }
     } catch (error) {
       if (signal.aborted) throw error
-      if (error instanceof ModelBudgetError || error instanceof ModelRequestError) throw error
-      this.revision = this.service.repository.read(this.courseId).revision
-      if (decisionId) {
-        const rejected = this.service.repository.transact(
-          this.courseId,
-          { requestId: 'decision-rejected:' + decisionId, input: { decisionId } },
-          (next) => {
-            next.decisions.find((item) => item.id === decisionId)!.status = 'rejected'
-            return { decisionId }
-          },
-        )
-        this.revision = rejected.state.revision
+      const markRejected = () => {
+        try {
+          this.revision = this.service.repository.read(this.courseId).revision
+          if (decisionId) {
+            const rejected = this.service.repository.transact(
+              this.courseId,
+              { requestId: 'decision-rejected:' + decisionId, input: { decisionId } },
+              (next) => {
+                const target = next.decisions.find((item) => item.id === decisionId)
+                if (target) target.status = 'rejected'
+                return { decisionId }
+              },
+            )
+            this.revision = rejected.state.revision
+          }
+        } catch {
+          /* 避免掩盖原始模型或预算异常 */
+        }
       }
+      if (error instanceof ModelBudgetError || error instanceof ModelRequestError) {
+        markRejected()
+        throw error
+      }
+      markRejected()
       return {
         text: JSON.stringify({
           error: error instanceof DomainError ? error.code : 'CAPABILITY_FAILED',
@@ -401,8 +428,9 @@ export class TutorToolset implements RuntimeToolset {
       }
       case 'ask_learner': {
         const question = text(raw.question, '导师回复', 6000)
+        const questions = parseClarificationQuestions(raw.questions)
         // 询问与提示也核对目标范围；不依赖文字解析驱动业务状态。
-        await this.capabilities.validation.message(state, question, 'clarification')
+        await this.capabilities.validation.message(state, clarificationText(question, questions), 'clarification')
         signal.throwIfAborted()
         const result = this.service.message(
           this.courseId,
@@ -411,11 +439,19 @@ export class TutorToolset implements RuntimeToolset {
           this.turnId,
           this.revision,
           text(raw.reason, '依据', 1600),
+          false,
+          questions,
         ).result
         this.yielded = true
         return result
       }
       case 'give_hint': {
+        const active = this.service.activity(state)
+        domainAssert(
+          active && active.record.status === 'active' && active.content.questions[active.record.index],
+          'INVALID_ACTIVITY',
+          '当前没有正在进行的题目可提供提示，如需沟通请使用 ask_learner',
+        )
         const hint = text(raw.hint, '提示', 8000)
         await this.capabilities.validation.message(state, hint, 'hint')
         signal.throwIfAborted()

@@ -3,7 +3,7 @@ import { domainAssert, DomainError, type ActivityContent, type CourseState, type
 import { gradeObjective } from '../domain/evidence.ts'
 import { feedbackMarkdown } from '../domain/feedback.ts'
 import { CourseService, addEvent } from '../application/course-service.ts'
-import { safeFetch } from '../runtime/url-safety.ts'
+import { readBodyLimited, ResponseTooLargeError, safeFetch } from '../runtime/url-safety.ts'
 import { htmlToText } from '../runtime/tools.ts'
 import { rejectSourceReason } from '../core/source-quality.ts'
 import { CodeSandbox } from './sandbox.ts'
@@ -138,8 +138,10 @@ export class TeachingCapabilities {
   async gradeAnswer(state: CourseState, signal: AbortSignal): Promise<Grade> {
     const pending = state.pendingAnswer
     domainAssert(pending, 'INVALID_ANSWER', '没有待评分的作答')
-    const activity = this.service.activity(state, pending.activityId)!
-    const question = activity.content.questions[activity.record.index]
+    const activity = this.service.activity(state, pending.activityId)
+    domainAssert(activity, 'INVALID_ACTIVITY', '待评分的活动不存在')
+    const question = activity.content.questions.find((item) => item.id === pending.questionId)
+    domainAssert(question, 'STALE_QUESTION', '待评分的题目不存在')
     const answer = this.service.repository.asset<{ answer: string }>(state.id, pending.asset).answer
     if (question.type === 'choice' || question.type === 'numeric') return gradeObjective(question, answer)
     if (question.type === 'code') {
@@ -147,13 +149,19 @@ export class TeachingCapabilities {
       const semantic = await this.validation.grade(state, question, answer)
       signal.throwIfAborted()
       const allTests = execution.passed === execution.total
+      const firstFailure = execution.results.find((item) => !item.passed)
+      const failureDetail = firstFailure?.error
+        ? `（失败原因：${firstFailure.error.slice(0, 200)}）`
+        : firstFailure
+          ? `（预期输出「${firstFailure.expected.slice(0, 80)}」，实际输出「${firstFailure.actual.slice(0, 80)}」）`
+          : ''
       const feedbackSections = semantic.feedbackSections && (allTests ? semantic.feedbackSections : {
         ...semantic.feedbackSections,
         summary: '程序未通过全部输入输出检查，本次作答还需完善。',
         strengths: semantic.correct ? [] : semantic.feedbackSections.strengths,
         improvements: [{
           title: '修复未通过的运行检查',
-          reason: `${execution.passed}/${execution.total} 项输入输出检查通过。独立内容评阅：${semantic.feedbackSections.summary}`,
+          reason: `${execution.passed}/${execution.total} 项输入输出检查通过${failureDetail}。独立内容评阅：${semantic.feedbackSections.summary}`,
           correction: '对照题目输入输出规范检查边界情况，修复程序后重新验证。',
         }, ...semantic.feedbackSections.improvements],
       })
@@ -186,24 +194,28 @@ export class TeachingCapabilities {
     }
     const result = await safeFetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) })
     const reason = rejectSourceReason(result.url.toString())
-    domainAssert(!reason && result.response.ok, 'SOURCE_UNAVAILABLE', reason ?? '资料无法访问')
-    domainAssert(result.response.body, 'SOURCE_UNAVAILABLE', '资料没有正文')
-    const reader = result.response.body.getReader()
-    const chunks: Buffer[] = []
-    let bytes = 0
-    try {
-      for (;;) {
-        const item = await reader.read()
-        if (item.done) break
-        bytes += item.value.byteLength
-        domainAssert(bytes <= 2_000_000, 'SOURCE_TOO_LARGE', '资料正文超过读取限制')
-        chunks.push(Buffer.from(item.value))
-      }
-    } finally {
-      await reader.cancel().catch(() => {})
+    if (reason || !result.response.ok) {
+      await result.response.body?.cancel().catch(() => {})
+      throw new DomainError('SOURCE_UNAVAILABLE', reason ?? '资料无法访问')
     }
-    const original = Buffer.concat(chunks).toString('utf8')
-    const extracted = result.response.headers.get('content-type')?.includes('html') ? htmlToText(original) : original
+    const contentType = (result.response.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('application/pdf')) {
+      await result.response.body?.cancel().catch(() => {})
+      throw new DomainError('SOURCE_UNAVAILABLE', 'PDF 资料无法核对正文，请改用静态 HTML 页面')
+    }
+    domainAssert(result.response.body, 'SOURCE_UNAVAILABLE', '资料没有正文')
+    let buffer: Buffer
+    try {
+      buffer = await readBodyLimited(result.response, 2_000_000)
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError)
+        throw new DomainError('SOURCE_TOO_LARGE', '资料正文超过读取限制')
+      throw error
+    }
+    if (buffer.subarray(0, 5).toString('latin1') === '%PDF-')
+      throw new DomainError('SOURCE_UNAVAILABLE', 'PDF 资料无法核对正文，请改用静态 HTML 页面')
+    const original = buffer.toString('utf8')
+    const extracted = contentType.includes('html') ? htmlToText(original) : original
     domainAssert(extracted.trim().length >= 80, 'SOURCE_UNAVAILABLE', '资料缺少可核对的正文')
     signal.throwIfAborted()
     const finalUrl = result.url.toString()

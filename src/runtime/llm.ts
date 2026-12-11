@@ -293,12 +293,13 @@ export function openaiTransport(options: LlmTransportOptions): LlmTransport {
           buffer = buffer.slice(newline + 1)
         }
       }
+      buffer += decoder.decode()
       if (buffer.trim() !== '') consumeLine(buffer)
     } catch (error) {
       if (signal.aborted) throw error
-      return { finish: 'error', error: classifyTransportFailure(error) }
+      return { finish: 'error', error: classifyTransportFailure(error), ...(usage ? { usage } : {}) }
     }
-    if (failure) return { finish: 'error', error: failure }
+    if (failure) return { finish: 'error', error: failure, ...(usage ? { usage } : {}) }
     // 正常 SSE 应以 finish_reason 收尾；连 [DONE] 都没有，说明网关/中转在生成完成前断流。
     // 不能按 stop 接受半截正文，否则会把截断内容当成完整结果发布。
     // 兼容只发 [DONE] 而不发 finish_reason 的中转：有明确结束标记时仍按完整回复处理。
@@ -308,7 +309,7 @@ export function openaiTransport(options: LlmTransportOptions): LlmTransport {
         message: '模型流在 finish_reason 或 [DONE] 之前结束，响应可能被截断',
       }, ...(usage ? { usage } : {}) }
     }
-    if (finishReason === 'content_filter') return { finish: 'error', error: { code: 'PI_AI_ERROR', message: '网关按内容策略拦截了本次回复（content_filter）' } }
+    if (finishReason === 'content_filter') return { finish: 'error', error: { code: 'PI_AI_ERROR', message: '网关按内容策略拦截了本次回复（content_filter）' }, ...(usage ? { usage } : {}) }
     const completeCalls = toolCalls.filter(call => call.id !== '' || call.function.name !== '')
     const reasoning = reasoningContent ? { reasoningContent } : {}
     if (finishReason === 'length') return { finish: 'length', text, ...(usage ? { usage } : {}), ...reasoning }
